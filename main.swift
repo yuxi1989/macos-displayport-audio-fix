@@ -311,6 +311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // ④ Actions
         m.addItem(menuItem("Check now", action: #selector(check), key: "c"))
         m.addItem(menuItem("Fix audio now…", action: #selector(fixManual), key: "f"))
+        m.addItem(menuItem("Turn display off", action: #selector(turnOffDisplay), key: "d"))
         m.addItem(NSMenuItem.separator())
 
         // ⑤ Toggles (settings, at the bottom)
@@ -730,6 +731,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !fixing else { return }
         fixing = true
         retimeDisplay()
+    }
+
+    // One-click display off (pmset displaysleepnow). After the display wakes,
+    // the wake observer triggers an audio check — auto fix covers the DP audio
+    // loss that this sleep cycle may cause.
+    @objc private func turnOffDisplay() {
+        awlog("display off requested (pmset displaysleepnow)")
+        // Small delay so the menu finishes closing before the screen blanks.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+            p.arguments = ["displaysleepnow"]
+            let pipe = Pipe()
+            p.standardOutput = pipe; p.standardError = pipe
+            do { try p.run() } catch { awlog("pmset spawn error: \(error)"); return }
+            p.waitUntilExit()
+            awlog("pmset displaysleepnow exit=\(p.terminationStatus)")
+        }
     }
     @objc private func toggleAuto() { autoFix.toggle(); refreshUI() }
     @objc private func quitApp() { stopPreventSleep(); NSApp.terminate(nil) }
