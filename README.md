@@ -1,0 +1,87 @@
+# SleepAudioFix
+
+A macOS menu bar app that automatically restores audio on external displays when it silently dies after the display goes to sleep — plus a DDC volume slider for displays whose system volume control is unavailable.
+
+<img alt="problem" src="https://developer.apple.com/forums" width="0"><!-- placeholder -->
+
+## The problem
+
+On macOS 27 (Apple Silicon), audio devices routed through DisplayPort can stop working after the display enters deep sleep (DPMS). After waking the display:
+
+- `afplay` / any CoreAudio playback fails with error `1937010544 ('stop')`
+- The device shows up in Sound settings but produces no sound
+- Only power-cycling the display (or replugging the cable) restores audio
+
+This is an Apple bug in the DCP audio clock/timeline handling (also reported on the
+[Apple Developer Forums, thread #845929](https://developer.apple.com/forums/thread/845929)).
+
+## The fix
+
+Switching the default output device's nominal sample rate `48000 → 44100 → 48000`
+forces macOS to tear down and rebuild the DCP audio engine. This reliably restores
+audio without power-cycling the display.
+
+SleepAudioFix automates this:
+
+1. **Event-driven detection** — listens for display wake notifications and probes
+   audio within ~2 seconds (light 30 s polling otherwise, near-zero resource use)
+2. **Auto fix** — if playback is stuck, switches the sample rate and re-probes in 3 s
+3. **Fallback** — if the rate switch fails, forces a display mode cycle instead
+
+Typical recovery time after waking: **under 40 seconds**, no manual intervention.
+
+## Features
+
+- 🔇 **Auto-fix after sleep** — hands-free audio recovery, display sleep stays enabled
+- 🔊 **DDC volume slider** — for displays that don't expose a volume control to macOS
+  (common on DisplayPort), adjusts volume via DDC/CI directly on the monitor
+- 🫘 **Status bar volume badge** — current volume shown as a colored badge on the
+  menu bar icon
+- 🎨 **8 status bar icon styles** — mono SF Symbols or colorful emoji
+- 🚀 **Launch at login** — optional LaunchAgent
+- ⚙️ **Manual controls** — "Check now" / "Fix audio now" from the menu
+
+## Requirements
+
+- Apple Silicon Mac
+- macOS 27.x (tested on 26B131; the underlying bug may not exist on older versions)
+- External display connected via DisplayPort (audio through DP)
+
+## Build
+
+Requires Xcode Command Line Tools. For DDC volume support, install
+[m1ddc](https://github.com/waydabber/m1ddc) first:
+
+```bash
+brew install m1ddc
+./build-app.sh
+open AudioFix.app
+```
+
+The build bundles `m1ddc` into the app (MIT-licensed, see `LICENSE-m1ddc.txt`).
+Without it, audio auto-fix still works but the DDC volume slider stays disabled.
+
+## Verified environment
+
+- Mac mini (M2), macOS 27.2.1 (26B131)
+- ASUS VG2781-5K (5K DisplayPort, speakers over DP audio)
+
+Other Mac/display combinations should work — the fix targets macOS itself, not a
+specific monitor. If it works (or doesn't) for you, please open an issue.
+
+## License
+
+MIT — see `LICENSE`. `m1ddc` is bundled under its own MIT license, see
+`LICENSE-m1ddc.txt`.
+
+---
+
+## 中文说明
+
+**问题**：macOS 27（Apple Silicon）下，DisplayPort 显示器的音频在显示器深度睡眠唤醒后失声，播放报错 `1937010544 ('stop')`，只有关掉显示器电源再开才能恢复。这是 Apple DCP 音频时钟/timeline 的 bug（[Apple 开发者论坛 #845929](https://developer.apple.com/forums/thread/845929)）。
+
+**修复原理**：把默认输出设备的采样率在 48000 → 44100 → 48000 之间切换一次，强制 macOS 重建 DCP 音频引擎，无需断电重启显示器。
+
+**功能**：唤醒事件驱动自动检测（约 2 秒内）→ 自动切采样率修复（实测唤醒后约 36 秒恢复）；显示器仍可正常睡眠。附带 DDC 音量滑块（针对系统音量条无效的 DP 显示器）、状态栏音量角标、开机自启、图标样式切换。
+
+**构建**：`brew install m1ddc && ./build-app.sh && open AudioFix.app`

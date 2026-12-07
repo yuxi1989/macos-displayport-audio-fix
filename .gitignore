@@ -1,0 +1,6 @@
+*.app/
+*.dmg
+AudioFix
+displayretime
+setrate
+.DS_Store
