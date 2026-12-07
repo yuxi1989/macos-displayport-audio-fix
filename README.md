@@ -58,6 +58,8 @@ Typical recovery time after waking: **under 40 seconds**, no manual intervention
 - 🎨 **8 status bar icon styles** — mono SF Symbols or colorful emoji
 - 🚀 **Launch at login** — optional LaunchAgent
 - ⚙️ **Manual controls** — "Check now" / "Fix audio now" from the menu
+- 🌙 **Turn display off** — one-click display sleep (`pmset displaysleepnow`);
+  on wake, auto fix restores DP audio automatically
 
 ## Requirements
 
