@@ -15,16 +15,17 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp AudioFix "$APP/Contents/MacOS/"
 cp displayretime setrate "$APP/Contents/Resources/"
-# m1ddc: reuse an installed copy, bundle it into the app
+cp vendor/bili_tick.wav vendor/bili_egg.wav "$APP/Contents/Resources/"
+# m1ddc: vendor the binary in the repo; fall back to a system install
 M1DDC=""
-for p in /opt/homebrew/bin/m1ddc /usr/local/bin/m1ddc "$(command -v m1ddc 2>/dev/null)"; do
+for p in "$(dirname "$0")/vendor/m1ddc" /opt/homebrew/bin/m1ddc /usr/local/bin/m1ddc "$(command -v m1ddc 2>/dev/null)"; do
   [ -x "$p" ] && M1DDC="$p" && break
 done
 if [ -n "$M1DDC" ]; then
   cp "$M1DDC" "$APP/Contents/Resources/m1ddc"
   echo "   bundled m1ddc from $M1DDC"
 else
-  echo "   WARNING: m1ddc not found — DDC volume disabled. Install with: brew install m1ddc"
+  echo "   WARNING: m1ddc not found — DDC volume disabled"
 fi
 cp Info.plist "$APP/Contents/"
 chmod +x "$APP/Contents/MacOS/AudioFix" "$APP/Contents/Resources/displayretime" "$APP/Contents/Resources/setrate"

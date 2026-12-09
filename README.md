@@ -60,6 +60,9 @@ Typical recovery time after waking: **under 40 seconds**, no manual intervention
 - ⚙️ **Manual controls** — "Check now" / "Fix audio now" from the menu
 - 🌙 **Turn display off** — one-click display sleep (`pmset displaysleepnow`);
   on wake, auto fix restores DP audio automatically
+- 🌐 **Bilingual menu** — switch English / 中文 from the menu; preference persists
+- 🏷️ **Version display** — current version shown at the bottom of the menu
+- 🖱️ **Right-click menu bar icon** to open the menu; left-click does nothing; double-click triggers a small Bilibili easter egg; triple-click fires a random fullscreen easter egg (10 effects, click-through overlay, auto-dismiss)
 
 ## Requirements
 
@@ -69,17 +72,16 @@ Typical recovery time after waking: **under 40 seconds**, no manual intervention
 
 ## Build
 
-Requires Xcode Command Line Tools. For DDC volume support, install
-[m1ddc](https://github.com/waydabber/m1ddc) first:
+Requires Xcode Command Line Tools. The DDC helper
+[m1ddc](https://github.com/waydabber/m1ddc) is vendored in `vendor/m1ddc` (MIT-licensed,
+see `LICENSE-m1ddc.txt`) and bundled into the app at build time — no Homebrew install needed.
+If you want to use a newer system version instead, install m1ddc via brew; the build
+prefers the vendored copy but falls back to a system install.
 
 ```bash
-brew install m1ddc
 ./build-app.sh
 open AudioFix.app
 ```
-
-The build bundles `m1ddc` into the app (MIT-licensed, see `LICENSE-m1ddc.txt`).
-Without it, audio auto-fix still works but the DDC volume slider stays disabled.
 
 ## Verified environment
 
@@ -102,8 +104,8 @@ MIT — see `LICENSE`. `m1ddc` is bundled under its own MIT license, see
 
 **修复原理**：把默认输出设备的采样率在 48000 → 44100 → 48000 之间切换一次，强制 macOS 重建 DCP 音频引擎，无需断电重启显示器。
 
-**功能**：唤醒事件驱动自动检测（约 2 秒内）→ 自动切采样率修复（实测唤醒后约 36 秒恢复）；显示器仍可正常睡眠。附带 DDC 音量滑块（针对系统音量条无效的 DP 显示器）、状态栏音量角标、开机自启、图标样式切换。
+**功能**：唤醒事件驱动自动检测（约 2 秒内）→ 自动切采样率修复（实测唤醒后约 36 秒恢复）；显示器仍可正常睡眠。附带 DDC 音量滑块（针对系统音量条无效的 DP 显示器）、状态栏音量角标、开机自启、图标样式切换、菜单中英切换、版本号显示。右键菜单栏图标展开菜单，左键单击无响应，双击触发小彩蛋，三击随机触发 10 种满屏彩蛋之一（全屏覆盖不挡操作，2.8 秒自动消失）。
 
 **安装**：`brew tap yuxi1989/tap && brew install --cask macos-displayport-audio-fix`，或从 [Releases](https://github.com/yuxi1989/macos-displayport-audio-fix/releases/latest) 下载已公证的 DMG 直接安装。
 
-**构建**：`brew install m1ddc && ./build-app.sh && open AudioFix.app`
+**构建**：`./build-app.sh && open AudioFix.app`（m1ddc 已内置于 `vendor/`，无需 brew 安装）

@@ -4,6 +4,32 @@ import AudioToolbox
 import CoreGraphics
 import IOKit.pwr_mgt
 import Darwin
+import QuartzCore
+
+// MARK: - Localization (en / zh)
+private enum L10n {
+    static let table: [String: [String: String]] = [
+        "en": [
+            "check": "Check now", "fix": "Fix audio now…", "off": "Turn display off",
+            "auto": "Auto fix", "sleep": "Prevent display sleep", "login": "Launch at login",
+            "quit": "Quit", "lang": "Language", "version": "Version",
+            "stuck": "Status: audio stuck", "healthy": "Status: healthy",
+            "last": "Last check:", "fixes": "Fixes:",
+            "tipStuck": "Audio stuck — click to retrain display", "tipHealthy": "Audio healthy",
+        ],
+        "zh": [
+            "check": "立即检查", "fix": "立即修复音频…", "off": "关闭显示器",
+            "auto": "自动修复", "sleep": "防止显示器休眠", "login": "开机自启",
+            "quit": "退出", "lang": "语言", "version": "版本",
+            "stuck": "状态：音频卡死", "healthy": "状态：正常",
+            "last": "上次检查：", "fixes": "修复次数：",
+            "tipStuck": "音频卡死 — 点击重训显示器", "tipHealthy": "音频正常",
+        ],
+    ]
+}
+private func L(_ key: String, _ lang: String) -> String {
+    L10n.table[lang]?[key] ?? L10n.table["en"]?[key] ?? key
+}
 
 private let logFile = "/tmp/audiowake.log"
 private func awlog(_ msg: String) {
@@ -23,30 +49,40 @@ private func awlog(_ msg: String) {
 //   2) Launch at login: menu toggle installs/removes a LaunchAgent.
 //   3) Status bar icon styles: selectable from the menu, persisted via UserDefaults.
 
-// Custom slider cell: [small speaker] white-filled track + white round thumb [large speaker].
+// Custom slider cell: [small speaker] adaptive track/fill/thumb [large speaker].
+// Use dynamic system colors so the slider stays visible in both light and dark menus.
 private final class VolumeSliderCell: NSSliderCell {
     override func knobRect(flipped: Bool) -> NSRect {
-        let r = super.knobRect(flipped: flipped)
+        // Center follows the value fraction so 100% puts the center at the track's right edge.
+        let track = super.barRect(flipped: flipped)
         let k: CGFloat = 16
-        return NSRect(x: r.minX, y: r.midY - k / 2, width: k, height: k)
+        let span = maxValue - minValue
+        let frac = span > 0 ? CGFloat((doubleValue - minValue) / span) : 0
+        let cx = track.minX + track.width * frac
+        return NSRect(x: cx - k / 2, y: track.midY - k / 2, width: k, height: k)
     }
     override func drawBar(inside rect: NSRect, flipped: Bool) {
         let h: CGFloat = 5
         let track = NSRect(x: rect.minX, y: rect.midY - h / 2, width: rect.width, height: h)
-        NSColor.white.withAlphaComponent(0.28).setFill()
+        NSColor.tertiaryLabelColor.setFill()
         NSBezierPath(roundedRect: track, xRadius: h / 2, yRadius: h / 2).fill()
-        // Fill up to the thumb center
-        let kr = knobRect(flipped: flipped)
-        let fw = max(0, min(track.width, kr.midX - track.minX))
+        // Fill by value fraction so 100% reaches the right edge
+        let span = maxValue - minValue
+        let frac = span > 0 ? CGFloat((doubleValue - minValue) / span) : 0
+        let fw = max(0, min(track.width, track.width * frac))
         if fw > 0.5 {
-            NSColor.white.setFill()
+            NSColor.labelColor.setFill()
             NSBezierPath(roundedRect: NSRect(x: track.minX, y: track.minY, width: fw, height: h),
                          xRadius: h / 2, yRadius: h / 2).fill()
         }
     }
     override func drawKnob(_ knobRect: NSRect) {
-        NSColor.white.setFill()
+        NSColor.windowBackgroundColor.setFill()
         NSBezierPath(ovalIn: knobRect).fill()
+        NSColor.labelColor.setStroke()
+        let outline = NSBezierPath(ovalIn: knobRect.insetBy(dx: 0.5, dy: 0.5))
+        outline.lineWidth = 1
+        outline.stroke()
     }
 }
 
@@ -54,8 +90,23 @@ private final class VolumeView: NSView {
     private let slider = NSSlider()
     private let leftIcon = NSImageView()
     private let rightIcon = NSImageView()
+    private let tickSound: NSSound? = {
+        if let url = Bundle.main.url(forResource: "bili_tick", withExtension: "wav"),
+           let s = NSSound(contentsOfFile: url.path, byReference: false) { return s }
+        return NSSound(named: "Pop")
+    }()
+    private var lastTick: TimeInterval = 0
     var onSet: ((Int) -> Void)?
     private var updating = false
+
+    // Short feedback tone on volume change; throttled so scrolling doesn't stack sounds.
+    private func playTick() {
+        let now = Date().timeIntervalSinceReferenceDate
+        guard now - lastTick > 0.05 else { return }
+        lastTick = now
+        tickSound?.stop()
+        tickSound?.play()
+    }
 
     init() {
         // View width 276pt (matches the icon picker); separators span 31..274.5pt in view coords
@@ -75,7 +126,8 @@ private final class VolumeView: NSView {
         configIcon(rightIcon, "speaker.wave.3.fill", 276 - pad - 20, 22)
         addSubview(leftIcon); addSubview(rightIcon)
 
-        slider.frame = NSRect(x: pad + 24, y: 4, width: 276 - pad * 2 - 48, height: 22)
+        // Leave room for the knob at both ends so it never overlaps the speaker icons
+        slider.frame = NSRect(x: pad + 30, y: 4, width: 276 - pad * 2 - 60, height: 22)
         slider.cell = VolumeSliderCell()
         slider.isContinuous = false   // write DDC only on release, avoid a burst of calls while dragging
         slider.minValue = 0; slider.maxValue = 100
@@ -96,6 +148,7 @@ private final class VolumeView: NSView {
     }
     @objc private func sliderChanged() {
         guard !updating else { return }
+        playTick()
         onSet?(Int(slider.intValue))
     }
 
@@ -108,6 +161,7 @@ private final class VolumeView: NSView {
         updating = true
         slider.intValue = Int32(next)
         updating = false
+        playTick()
         onSet?(next)
     }
 }
@@ -161,8 +215,297 @@ private final class IconPickerView: NSView {
     override var intrinsicContentSize: NSSize { frame.size }
 }
 
+// Fullscreen easter-egg overlay: borderless, click-through, auto-dismiss.
+// True Bilibili look, mirrored from egg-debug/index.html: white stroked danmaku,
+// brand pink #FB7299 / blue #00AEEC, cool gray stage #F1F2F3.
+private final class FullscreenEggView: NSView {
+    private let effect: Int
+    private let w: CGFloat
+    private let h: CGFloat
+    // Mirrored from egg-debug/index.html DEFAULT
+    private let dur: CFTimeInterval = 2.8
+    private let density: CGFloat = 1
+    private let fontSize: CGFloat = 26
+    private let gap: CGFloat = 44
+    private let speed: CGFloat = 1
+
+    private let pink = NSColor(calibratedRed: 0.984, green: 0.447, blue: 0.600, alpha: 1)
+    private let blue = NSColor(calibratedRed: 0, green: 0.682, blue: 0.925, alpha: 1)
+    private let ink = NSColor(calibratedRed: 0.094, green: 0.098, blue: 0.110, alpha: 1)
+    private let sub = NSColor(calibratedRed: 0.380, green: 0.400, blue: 0.427, alpha: 1)
+    private let gray = NSColor(calibratedRed: 0.945, green: 0.949, blue: 0.953, alpha: 1)
+
+    init(effect: Int, frame: NSRect) {
+        self.effect = effect
+        self.w = frame.width
+        self.h = frame.height
+        super.init(frame: frame)
+        wantsLayer = true
+        switch effect {
+        case 2: layer?.backgroundColor = NSColor.white.cgColor
+        case 9: layer?.backgroundColor = NSColor(calibratedWhite: 0.063, alpha: 1).cgColor
+        default: layer?.backgroundColor = gray.cgColor
+        }
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { build() }
+    }
+
+    // CSS y is measured from the top; CoreAnimation y from the bottom.
+    private func py(_ cssY: CGFloat) -> CGFloat { h - cssY }
+
+    private func timing(_ linear: Bool) -> CAMediaTimingFunction {
+        linear ? CAMediaTimingFunction(name: .linear) : CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+    }
+    private func anim(_ l: CALayer, _ key: String, from: Any, to: Any,
+                      dur: CFTimeInterval, delay: CFTimeInterval = 0,
+                      autorev: Bool = false, reps: Float = 0, linear: Bool = false) {
+        let a = CABasicAnimation(keyPath: key)
+        a.fromValue = from; a.toValue = to
+        a.duration = dur; a.beginTime = CACurrentMediaTime() + delay
+        a.fillMode = .forwards; a.isRemovedOnCompletion = false
+        a.autoreverses = autorev; a.repeatCount = reps
+        a.timingFunction = timing(linear)
+        l.add(a, forKey: key + "\(delay)")
+    }
+    private func keyframes(_ l: CALayer, _ key: String, values: [Any],
+                           dur: CFTimeInterval, delay: CFTimeInterval = 0,
+                           reps: Float = 0, linear: Bool = false) {
+        let a = CAKeyframeAnimation(keyPath: key)
+        a.values = values
+        a.duration = dur; a.beginTime = CACurrentMediaTime() + delay
+        a.fillMode = .forwards; a.isRemovedOnCompletion = false
+        a.repeatCount = reps
+        a.timingFunction = timing(linear)
+        l.add(a, forKey: key + "k\(delay)")
+    }
+    private func pop(_ l: CALayer, delay: CFTimeInterval) {
+        keyframes(l, "transform.scale", values: [0.5, 1.06, 1], dur: 0.45, delay: delay)
+        anim(l, "opacity", from: 0, to: 1, dur: 0.2, delay: delay)
+    }
+    private func rotateValues(_ degrees: [CGFloat]) -> [Any] {
+        degrees.map { NSValue(caTransform3D: CATransform3DMakeRotation($0 * .pi / 180, 0, 0, 1)) }
+    }
+
+    private func text(_ s: String, _ size: CGFloat, _ color: NSColor,
+                      _ cssX: CGFloat, _ cssY: CGFloat, stroke: Bool = false) -> CATextLayer {
+        let l = CATextLayer()
+        if stroke {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: size, weight: .medium),
+                .foregroundColor: color,
+                .strokeColor: NSColor.black.withAlphaComponent(0.82),
+                .strokeWidth: -3.0,
+                .shadow: {
+                    let sh = NSShadow(); sh.shadowColor = NSColor.black.withAlphaComponent(0.45)
+                    sh.shadowOffset = NSSize(width: 0, height: -1); sh.shadowBlurRadius = 2
+                    return sh
+                }()
+            ]
+            l.string = NSAttributedString(string: s, attributes: attrs)
+        } else {
+            l.string = s as NSString
+            l.font = NSFont.systemFont(ofSize: size, weight: .semibold)
+            l.fontSize = size
+            l.foregroundColor = color.cgColor
+        }
+        l.alignmentMode = .center
+        l.contentsScale = 2
+        let tw = max(80, CGFloat((s as NSString).length) * size * 1.05)
+        l.frame = CGRect(x: 0, y: 0, width: tw, height: size * 1.7)
+        l.position = CGPoint(x: cssX, y: py(cssY))
+        layer?.addSublayer(l)
+        return l
+    }
+    private func block(_ s: String, _ color: NSColor, _ cssX: CGFloat, _ cssY: CGFloat,
+                       _ bw: CGFloat, _ bh: CGFloat, size: CGFloat, radius: CGFloat = 0) -> CALayer {
+        let l = CALayer()
+        l.frame = CGRect(x: 0, y: 0, width: bw, height: bh)
+        l.position = CGPoint(x: cssX, y: py(cssY))
+        l.backgroundColor = color.cgColor
+        l.cornerRadius = radius
+        layer?.addSublayer(l)
+        if !s.isEmpty {
+            let t = CATextLayer()
+            t.string = s as NSString
+            t.font = NSFont.systemFont(ofSize: size, weight: .bold)
+            t.fontSize = size
+            t.foregroundColor = NSColor.white.cgColor
+            t.alignmentMode = .center
+            t.contentsScale = 2
+            t.frame = l.bounds
+            l.addSublayer(t)
+        }
+        return l
+    }
+    private func card(_ s: String, _ color: NSColor, _ cssX: CGFloat, _ cssY: CGFloat,
+                      _ cw: CGFloat, _ ch: CGFloat, size: CGFloat,
+                      fill: NSColor = .white, radius: CGFloat = 6) -> CALayer {
+        let l = CALayer()
+        l.frame = CGRect(x: 0, y: 0, width: cw, height: ch)
+        l.position = CGPoint(x: cssX, y: py(cssY))
+        l.backgroundColor = fill.cgColor
+        l.cornerRadius = radius
+        l.borderColor = NSColor(calibratedWhite: 0.89, alpha: 1).cgColor
+        l.borderWidth = 1
+        layer?.addSublayer(l)
+        if !s.isEmpty {
+            let t = CATextLayer()
+            t.string = s as NSString
+            t.font = NSFont.systemFont(ofSize: size, weight: .semibold)
+            t.fontSize = size
+            t.foregroundColor = color.cgColor
+            t.alignmentMode = .center
+            t.contentsScale = 2
+            t.frame = l.bounds
+            l.addSublayer(t)
+        }
+        return l
+    }
+    private func danmakuLoop(_ texts: [String], _ count: Int,
+                             size: CGFloat? = nil, color: NSColor = .white) {
+        let tracks = max(3, Int((h - 50) / gap))
+        let n = max(1, Int(round(CGFloat(count) * density)))
+        let sz = size ?? fontSize
+        let spawnSpan = min(dur * 0.32, 1.2)
+        let travel = min(dur * 0.68, 2.1) / Double(speed)
+        for i in 0..<n {
+            let s = texts[i % texts.count]
+            let cssY = 30 + CGFloat(i % tracks) * gap
+            let l = text(s, sz, color, w + 40, cssY, stroke: true)
+            let tw = l.frame.width
+            let dist = w + tw + 120
+            anim(l, "position.x", from: w + 40, to: w + 40 - dist,
+                 dur: travel, delay: Double(i) / Double(n) * spawnSpan, linear: true)
+        }
+    }
+
+    private func build() {
+        switch effect {
+        case 1:
+            danmakuLoop(["前方高能", "2333", "awsl", "打卡", "干杯~", "bilibili", "爷青回", "好耶", "空降成功", "UP主加油"], 16)
+        case 2:
+            let tv = card("📺", ink, w / 2, h / 2 - 30, 180, 150, size: 84,
+                          fill: gray, radius: 12)
+            keyframes(tv, "transform", values: rotateValues([0, 3, -3, 0]),
+                      dur: 0.12, reps: 24, linear: true)
+            let label = text("正在加载...", 20, sub, w / 2, h / 2 + 90)
+            pop(label, delay: 0.2)
+            for i in 0..<3 {
+                let dot = block("", pink, w / 2 - 30 + CGFloat(i) * 30, h / 2 + 130, 14, 14, size: 1, radius: 7)
+                keyframes(dot, "position.y", values: [dot.position.y, dot.position.y + 8, dot.position.y],
+                          dur: 0.5, delay: Double(i) * 0.15, reps: 5)
+            }
+        case 3:
+            for (i, s) in ["👍", "🪙", "⭐"].enumerated() {
+                let x = w / 2 + CGFloat(i - 1) * 180
+                let d = card(s, pink, x, h / 2 + 30, 120, 120, size: 64)
+                pop(d, delay: Double(i) * 0.35)
+                let label = text(["点赞", "投币", "收藏"][i], 20, pink, x, h / 2 + 130)
+                pop(label, delay: Double(i) * 0.35 + 0.2)
+            }
+        case 4:
+            danmakuLoop(["干杯~(゜-゜)つロ", "干杯~", "好耶", "再来一杯", "2333"], 18)
+            let c = text("🍻", 96, .white, w / 2, h / 2, stroke: true)
+            pop(c, delay: 0.6)
+        case 5:
+            danmakuLoop(["再来一遍", "再来一遍", "再来一遍", "前方高能", "666666"], 22, size: fontSize + 4)
+            let s = text("再来一遍", fontSize + 18, .white, w / 2, h / 2, stroke: true)
+            keyframes(s, "position.x", values: [s.position.x, s.position.x + 6, s.position.x - 6, s.position.x],
+                      dur: 0.1, delay: 0.5, reps: 12, linear: true)
+        case 6:
+            let a = block("22", pink, w / 2 - 140, h / 2 + 30, 180, 180, size: 88)
+            let b = block("33", blue, w / 2 + 140, h / 2 + 30, 180, 180, size: 88)
+            anim(a, "position.x", from: -(w / 2 + 300), to: w / 2 - 140, dur: 0.8)
+            anim(b, "position.x", from: w + w / 2 + 300, to: w / 2 + 140, dur: 0.8)
+        case 7:
+            for (i, s) in ["3  小伙伴", "2  好友", "1  你"].enumerated() {
+                let cssY = h / 2 - 110 + CGFloat(2 - i) * 92
+                let d = card(s, i == 2 ? pink : ink, w / 2, -120, 420, 66,
+                             size: i == 2 ? 34 : 26)
+                anim(d, "position.y", from: py(-120), to: py(cssY), dur: 0.6, delay: Double(i) * 0.12)
+            }
+        case 8:
+            let box = card("", .white, w / 2, h / 2 + 30, 560, 120, size: 1, radius: 6)
+            pop(box, delay: 0.1)
+            _ = block("", gray, w / 2, h / 2 + 30, 500, 34, size: 1, radius: 4)
+            let fill = block("", pink, w / 2 - 250, h / 2 + 13, 500, 34, size: 1, radius: 4)
+            fill.anchorPoint = CGPoint(x: 0, y: 0.5)
+            fill.position = CGPoint(x: w / 2 - 250, y: py(h / 2 + 30))
+            anim(fill, "transform.scale.x", from: 0, to: 1, dur: min(dur - 0.5, 1.6), delay: 0.25)
+            let bolt = text("⚡", 64, .white, w / 2, h / 2 - 60, stroke: true)
+            pop(bolt, delay: 1.5)
+        case 9:
+            let line = block("", .white, w / 2, h / 2, min(w * 0.7, 560), 4, size: 1)
+            keyframes(line, "opacity", values: [0, 1, 1, 0], dur: 1.6, linear: true)
+            anim(line, "transform.scale.x", from: 0.02, to: 1, dur: 0.6)
+            let flash = block("", .white, w / 2, h / 2, min(w * 0.7, 560), min(h * 0.7, 340), size: 1)
+            keyframes(flash, "transform.scale.y", values: [0.005, 1], dur: 0.7, delay: 0.35)
+            keyframes(flash, "opacity", values: [0.9, 0.12], dur: 0.7, delay: 0.35)
+            let logo = text("bilibili", 64, pink, w / 2, h / 2 - 10)
+            pop(logo, delay: 0.95)
+            let sub2 = text("(゜-゜)つロ 乾杯~", 22, NSColor(calibratedWhite: 0.79, alpha: 1), w / 2, h / 2 + 70)
+            pop(sub2, delay: 1.25)
+        default:
+            let g = text("🎁", 120, .white, w / 2, h / 2 + 20, stroke: true)
+            pop(g, delay: 0.2)
+            danmakuLoop(["感谢打赏", "好耶", "老板大气", "2333", "bilibili"], 14)
+        }
+    }
+}
+
+private final class EggWindow: NSWindow {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let prefs = UserDefaults.standard
+    private lazy var lang: String = {
+        // Manual choice wins; otherwise follow the system's preferred language.
+        if let v = prefs.string(forKey: "lang"), L10n.table[v] != nil { return v }
+        let sys = Locale.preferredLanguages.first ?? "en"
+        return sys.lowercased().hasPrefix("zh") ? "zh" : "en"
+    }()
+    private func t(_ key: String) -> String { L(key, lang) }
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.01"
+    }
+
+    // Easter egg: double-click the menu bar icon → 2s B-style animation.
+    private var eggActive = false
+    private var eggPhase = 0
+    private var eggAnimTimer: Timer?
+    private let eggIcons = ["📺", "🫘", "🍀", "🐧"]
+    private let eggSound: NSSound? = {
+        if let url = Bundle.main.url(forResource: "bili_egg", withExtension: "wav"),
+           let s = NSSound(contentsOfFile: url.path, byReference: false) { return s }
+        return NSSound(named: "Tink")
+    }()
+    @objc private func eggTick() {
+        eggPhase = (eggPhase + 1) % eggIcons.count
+        refreshUI()
+    }
+    private func triggerEgg() {
+        eggActive = true
+        eggPhase = 0
+        eggSound?.stop(); eggSound?.play()
+        awlog("easter egg triggered (゜-゜)つロ 干杯~")
+        eggAnimTimer?.invalidate()
+        eggAnimTimer = Timer.scheduledTimer(timeInterval: 0.25, target: self,
+                                            selector: #selector(eggTick), userInfo: nil, repeats: true)
+        refreshUI()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self = self else { return }
+            self.eggActive = false
+            self.eggAnimTimer?.invalidate()
+            self.eggAnimTimer = nil
+            self.refreshUI()
+        }
+    }
 
     // Status bar icon candidates: symbol = SF Symbol (mono template); emoji = colorful icon.
     private let iconStyles: [(title: String, symbol: String, emoji: String)] = [
@@ -229,6 +572,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if preventSleep { startPreventSleep() }
         registerWakeObserver()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        installStatusItemClickHandling()
         buildMenu()
         refreshUI()
         refreshVolume()   // read volume once at startup so the badge shows immediately
@@ -275,6 +619,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return it
     }
 
+    // Menu bar icon gestures: right-click opens menu; single click ignored;
+    // double-click triggers the small egg; triple-click fires a random fullscreen egg.
+    private var eventMonitor: Any?
+    private var iconTaps = 0
+    private var iconTapTimer: Timer?
+    private var eggWindow: NSWindow?
+    private func installStatusItemClickHandling() {
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self = self,
+                  let button = self.statusItem.button,
+                  event.window === button.window,
+                  button.frame.contains(event.locationInWindow) else { return event }
+            if event.type == .rightMouseDown {
+                self.statusItem.popUpMenu(self.statusMenu)
+                return nil
+            }
+            self.countIconTap()
+            return nil
+        }
+    }
+    private func countIconTap() {
+        iconTaps += 1
+        iconTapTimer?.invalidate()
+        iconTapTimer = Timer.scheduledTimer(timeInterval: 0.32, target: self,
+                                            selector: #selector(resolveIconTaps), userInfo: nil, repeats: false)
+    }
+    @objc private func resolveIconTaps() {
+        let n = iconTaps
+        iconTaps = 0
+        if n == 2 { triggerEgg() }
+        else if n >= 3 { showFullscreenEgg() }
+    }
+    private func showFullscreenEgg() {
+        let screen = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let win = EggWindow(contentRect: screen, styleMask: .borderless, backing: .buffered, defer: false)
+        win.level = .screenSaver
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.ignoresMouseEvents = true
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        win.alphaValue = 0
+        let picked = Int.random(in: 1...10)
+        win.contentView = FullscreenEggView(effect: picked, frame: screen)
+        win.orderFrontRegardless()
+        eggWindow = win
+        NSAnimationContext.runAnimationGroup { $0.duration = 0.18; win.animator().alphaValue = 1 }
+        eggSound?.stop(); eggSound?.play()
+        awlog("fullscreen easter egg #\(picked)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+            guard let self = self, self.eggWindow === win else { return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.35
+                win.animator().alphaValue = 0
+            }) {
+                win.orderOut(nil)
+                if self.eggWindow === win { self.eggWindow = nil }
+            }
+        }
+    }
+
     private func buildMenu() {
         let m = NSMenu()
 
@@ -309,30 +713,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(NSMenuItem.separator())
 
         // ④ Actions
-        m.addItem(menuItem("Check now", action: #selector(check), key: "c"))
-        m.addItem(menuItem("Fix audio now…", action: #selector(fixManual), key: "f"))
-        m.addItem(menuItem("Turn display off", action: #selector(turnOffDisplay), key: "d"))
+        m.addItem(menuItem(t("check"), action: #selector(check), key: "c"))
+        m.addItem(menuItem(t("fix"), action: #selector(fixManual), key: "f"))
+        m.addItem(menuItem(t("off"), action: #selector(turnOffDisplay), key: "d"))
         m.addItem(NSMenuItem.separator())
 
         // ⑤ Toggles (settings, at the bottom)
-        let auto = menuItem("Auto fix", action: #selector(toggleAuto), key: "a")
+        let auto = menuItem(t("auto"), action: #selector(toggleAuto), key: "a")
         auto.tag = 4
         m.addItem(auto)
-        let ps = menuItem("Prevent display sleep", action: #selector(togglePreventSleep), key: "s")
+        let ps = menuItem(t("sleep"), action: #selector(togglePreventSleep), key: "s")
         ps.tag = 5
         m.addItem(ps)
-        let la = menuItem("Launch at login", action: #selector(toggleLaunchAtLogin), key: "l")
+        let la = menuItem(t("login"), action: #selector(toggleLaunchAtLogin), key: "l")
         la.tag = 6
         m.addItem(la)
         m.addItem(NSMenuItem.separator())
 
-        m.addItem(menuItem("Quit", action: #selector(quitApp), key: "q"))
+        // ⑥ Language switch + version display
+        let langItem = menuItem("\(t("lang")): \(lang == "zh" ? "中文" : "English")",
+                                action: #selector(toggleLanguage), key: "")
+        langItem.tag = 9
+        m.addItem(langItem)
+        let verItem = menuItem("\(t("version")) \(appVersion)", action: nil, key: "")
+        verItem.tag = 10
+        m.addItem(verItem)
+        m.addItem(NSMenuItem.separator())
+
+        m.addItem(menuItem(t("quit"), action: #selector(quitApp), key: "q"))
         statusMenu = m
         statusMenu.delegate = self
-        statusItem.menu = m
+        // No statusItem.menu: left-click must stay inert; right-click opens via popUpMenu.
     }
 
-    func menuWillOpen(_ menu: NSMenu) { refreshVolume() }
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshVolume()
+    }
 
     // Fixed-size SF Symbol so menu items render correctly
     private func symbolImage(_ symbol: String, pointSize: CGFloat) -> NSImage? {
@@ -388,6 +804,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func statusImage() -> NSImage? {
+        if eggActive {
+            let e = emojiImage(eggIcons[eggPhase], size: 20, point: 16)
+            return withVolumeBadge(e, volume: ddcVolume, available: ddcAvailable)
+        }
         if isStuck {
             let i = NSImage(systemSymbolName: "speaker.slash.fill", accessibilityDescription: nil)
             i?.isTemplate = true
@@ -409,17 +829,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshUI() {
-        statusMenu.item(withTag: 1)?.attributedTitle = styledTitle(isStuck ? "Status: audio stuck" : "Status: healthy")
-        statusMenu.item(withTag: 2)?.attributedTitle = styledTitle("Last check: \(lastCheck)")
-        statusMenu.item(withTag: 3)?.attributedTitle = styledTitle("Fixes: \(fixCount)")
+        statusMenu.item(withTag: 1)?.attributedTitle = styledTitle(isStuck ? t("stuck") : t("healthy"))
+        statusMenu.item(withTag: 2)?.attributedTitle = styledTitle("\(t("last")) \(lastCheck)")
+        statusMenu.item(withTag: 3)?.attributedTitle = styledTitle("\(t("fixes")) \(fixCount)")
         statusMenu.item(withTag: 4)?.state = autoFix ? .on : .off
         statusMenu.item(withTag: 5)?.state = preventSleep ? .on : .off
         statusMenu.item(withTag: 6)?.state = isLaunchAtLogin() ? .on : .off
         (statusMenu.item(withTag: 7)?.view as? IconPickerView)?.setSelected(iconStyle)
+        statusMenu.item(withTag: 10)?.attributedTitle =
+            styledTitle(eggActive ? "bilibili (゜-゜)つロ 干杯~" : "\(t("version")) \(appVersion)")
 
         guard let button = statusItem.button else { return }
         button.image = statusImage()
-        button.toolTip = isStuck ? "Audio stuck — click to retrain display" : "Audio healthy"
+        button.toolTip = eggActive ? "bilibili (゜-゜)つロ 干杯~" : (isStuck ? t("tipStuck") : t("tipHealthy"))
+    }
+
+    @objc private func toggleLanguage() {
+        lang = (lang == "zh") ? "en" : "zh"
+        prefs.set(lang, forKey: "lang")
+        awlog("language → \(lang)")
+        buildMenu()
+        refreshUI()
     }
 
     private func selectIcon(_ i: Int) {
