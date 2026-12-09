@@ -217,7 +217,7 @@ private final class IconPickerView: NSView {
 
 // Fullscreen easter-egg overlay: borderless, click-through, auto-dismiss.
 // True Bilibili look, mirrored from egg-debug/index.html: white stroked danmaku,
-// brand pink #FB7299 / blue #00AEEC, cool gray stage #F1F2F3.
+// brand pink #FB7299 / blue #00AEEC, transparent stage over the desktop.
 private final class FullscreenEggView: NSView {
     private let effect: Int
     private let w: CGFloat
@@ -241,11 +241,8 @@ private final class FullscreenEggView: NSView {
         self.h = frame.height
         super.init(frame: frame)
         wantsLayer = true
-        switch effect {
-        case 2: layer?.backgroundColor = NSColor.white.cgColor
-        case 9: layer?.backgroundColor = NSColor(calibratedWhite: 0.063, alpha: 1).cgColor
-        default: layer?.backgroundColor = gray.cgColor
-        }
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
