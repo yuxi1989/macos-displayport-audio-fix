@@ -5,15 +5,17 @@
     <key>CFBundleExecutable</key>
     <string>AudioFix</string>
     <key>CFBundleIdentifier</key>
-    <string>com.local.audiofix</string>
+    <string>com.local.audiofix.v2</string>
     <key>CFBundleName</key>
     <string>AudioFix</string>
     <key>CFBundleDisplayName</key>
     <string>SleepAudioFix</string>
+    <key>CFBundleIconFile</key>
+    <string>AudioFix.icns</string>
 	<key>CFBundleVersion</key>
-	<string>1.2.2</string>
+	<string>1.2.3</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.2</string>
+	<string>1.2.3</string>
     <key>LSUIElement</key>
     <true/>
     <key>CFBundlePackageType</key>

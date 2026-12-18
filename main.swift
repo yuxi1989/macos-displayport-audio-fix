@@ -5,6 +5,7 @@ import CoreGraphics
 import IOKit.pwr_mgt
 import Darwin
 import QuartzCore
+import UserNotifications
 
 // MARK: - Localization (en / zh)
 private enum L10n {
@@ -16,6 +17,13 @@ private enum L10n {
             "stuck": "Status: audio stuck", "healthy": "Status: healthy",
             "last": "Last check:", "fixes": "Fixes:",
             "tipStuck": "Audio stuck — click to retrain display", "tipHealthy": "Audio healthy",
+            "notify": "Fix notifications", "export": "Export diagnostics…",
+            "update": "Check for updates", "updateAvail": "Update available",
+            "fixOK": "Audio is back! (゜-゜)つロ", "fixOKBody": "Display audio is restored. Cheers~ 🍻",
+            "fixFail": "Audio ran away (´･ω･`)", "fixFailBody": "Check the cable, then poke me again~",
+            "notifyAuthTitle": "Notifications need permission",
+            "notifyAuthBody": "AudioFix couldn't get notification permission. Enable it in System Settings → Notifications. The built-in result popup works without it.",
+            "notifyOpenSettings": "Open Settings", "notifyDismiss": "OK",
         ],
         "zh": [
             "fix": "立即修复音频…", "off": "关闭显示器",
@@ -24,6 +32,13 @@ private enum L10n {
             "stuck": "状态：音频卡死", "healthy": "状态：正常",
             "last": "上次检查：", "fixes": "修复次数：",
             "tipStuck": "音频卡死 — 点击重训显示器", "tipHealthy": "音频正常",
+            "notify": "修复结果通知", "export": "导出诊断报告…",
+            "update": "检查更新", "updateAvail": "发现新版本",
+            "fixOK": "音频回来啦！(゜-゜)つロ", "fixOKBody": "显示器音频已恢复，干杯~ 🍻",
+            "fixFail": "音频离家出走了 (´･ω･`)", "fixFailBody": "快检查线缆，再戳我一下就好啦～",
+            "notifyAuthTitle": "通知需要授权",
+            "notifyAuthBody": "AudioFix 未获得系统通知权限。可在「系统设置 → 通知」中开启；未授权时内置结果弹窗仍会显示。",
+            "notifyOpenSettings": "打开设置", "notifyDismiss": "知道了",
         ],
     ]
 }
@@ -459,7 +474,7 @@ private final class EggWindow: NSWindow {
     override var canBecomeMain: Bool { false }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     private let prefs = UserDefaults.standard
     private lazy var lang: String = {
         // Manual choice wins; otherwise follow the system's preferred language.
@@ -535,6 +550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var statusMenu: NSMenu!
     private var timer: Timer?
+    private var updateTimer: Timer?
     private let pollInterval: TimeInterval = 30    // fallback poll; event-driven path handles fast response
     private let recheckDelay: TimeInterval = 3     // re-check wait: act once the stuck state is confirmed
     private let suppressInterval: TimeInterval = 20 // cooldown after a fix, prevents repeat triggers
@@ -553,6 +569,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var recoveryRetries = 0
     private var knownGoodOutputUID = ""
     private var knownGoodOutputName = ""
+
+    // Auto update check (GitHub Releases API, cached in UserDefaults)
+    private var updateAvailableVersion: String?
+    private let updateCheckURL = "https://api.github.com/repos/yuxi1989/macos-displayport-audio-fix/releases/latest"
+    private let updateCheckInterval: TimeInterval = 6 * 3600  // 6h
+    private let updateReleaseURL = "https://github.com/yuxi1989/macos-displayport-audio-fix/releases/latest"
+
+    // Fix-result notifications (opt-in via menu)
+    private var notifyEnabled: Bool {
+        get { prefs.object(forKey: "notify") == nil ? true : prefs.bool(forKey: "notify") }
+        set { prefs.set(newValue, forKey: "notify") }
+    }
+    private var notificationAuthorized = false
 
     private struct AudioOutputSnapshot {
         let id: AudioDeviceID
@@ -590,6 +619,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         check()
         timer = Timer.scheduledTimer(timeInterval: pollInterval, target: self,
                                      selector: #selector(check), userInfo: nil, repeats: true)
+
+        // Fix-result notifications
+        UNUserNotificationCenter.current().delegate = self
+        refreshNotificationAuthorization()
+        // Auto update check: 3s after launch, then every 6h.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            self?.checkForUpdates()
+        }
+        updateTimer = Timer.scheduledTimer(timeInterval: updateCheckInterval, target: self,
+                                           selector: #selector(checkForUpdates), userInfo: nil, repeats: true)
     }
 
     // Display/system wake -> probe 2s later. Bypasses the up-to-30s fallback poll to cut fix latency.
@@ -720,6 +759,148 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: - Auto update check
+    private func compareVersions(_ a: String, _ b: String) -> Int {
+        let nums = { (s: String) -> [Int] in
+            s.trimmingCharacters(in: .whitespacesAndNewlines)
+             .replacingOccurrences(of: "v", with: "")
+             .split(separator: ".").map { Int($0) ?? 0 }
+        }
+        let x = nums(a), y = nums(b)
+        for i in 0..<max(x.count, y.count) {
+            let xi = i < x.count ? x[i] : 0
+            let yi = i < y.count ? y[i] : 0
+            if xi != yi { return xi > yi ? 1 : -1 }
+        }
+        return 0
+    }
+
+    @objc private func checkForUpdates() {
+        guard let url = URL(string: updateCheckURL) else { return }
+        var req = URLRequest(url: url)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.timeoutInterval = 10
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            guard let self = self else { return }
+            if let e = error { awlog("update check failed: \(e.localizedDescription)"); return }
+            guard let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = json["tag_name"] as? String else {
+                awlog("update check: bad response")
+                return
+            }
+            let remote = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            let newer = self.compareVersions(remote, self.appVersion) > 0
+            awlog("update check: remote=\(remote) local=\(self.appVersion) newer=\(newer)")
+            DispatchQueue.main.async {
+                self.updateAvailableVersion = newer ? remote : nil
+                self.prefs.set(Date(), forKey: "lastUpdateCheck")
+                self.refreshUI()
+            }
+        }.resume()
+    }
+
+    @objc private func openReleases() {
+        if let url = URL(string: updateReleaseURL) { NSWorkspace.shared.open(url) }
+    }
+
+    // MARK: - Fix-result notifications
+    // The built-in banner is the primary, permission-free path. A system
+    // notification is added only if permission was already granted in System
+    // Settings — never prompt for it (macOS's dialog is intrusive and ugly).
+    private func refreshNotificationAuthorization() {
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            self?.notificationAuthorized = (settings.authorizationStatus == .authorized)
+        }
+    }
+
+    private func sendNotification(title: String, body: String, success: Bool) {
+        guard notifyEnabled else { return }
+        guard notificationAuthorized else {
+            awlog("notification skipped — system permission not granted")
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: "audiofix.\(UUID().uuidString)",
+                                            content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { error in
+            if let e = error { awlog("notification error: \(e.localizedDescription)") }
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    @objc private func toggleNotify() {
+        notifyEnabled.toggle()
+        if notifyEnabled {
+            // New bundle id (or first run) needs a one-time system prompt.
+            // Only ask when the user explicitly enables the menu item.
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                awlog("notification authorization granted=\(granted)")
+                self.notificationAuthorized = granted
+            }
+        } else {
+            refreshNotificationAuthorization()
+        }
+        awlog("notifications → \(notifyEnabled)")
+        refreshUI()
+    }
+
+    // MARK: - Diagnostics export
+    @objc private func exportDiagnostics() {
+        var lines: [String] = []
+        lines.append("=== SleepAudioFix Diagnostics ===")
+        lines.append("Generated: \(Date())")
+        lines.append("App version: \(appVersion)")
+        lines.append("macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
+        lines.append("Auto fix: \(autoFix), fixes so far: \(fixCount), stuck now: \(isStuck)")
+        lines.append("Known-good output: \(knownGoodOutputName) uid=\(knownGoodOutputUID)")
+        lines.append("")
+        lines.append("--- Displays ---")
+        var cnt: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &cnt)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(cnt))
+        CGGetOnlineDisplayList(cnt, &ids, &cnt)
+        for id in ids {
+            let mode = CGDisplayCopyDisplayMode(id)
+            lines.append("id=\(id) active=\(CGDisplayIsActive(id) != 0) main=\(CGDisplayIsMain(id) != 0) builtin=\(CGDisplayIsBuiltin(id) != 0) logical=\(mode?.width ?? 0)x\(mode?.height ?? 0) backing=\(mode?.pixelWidth ?? 0)x\(mode?.pixelHeight ?? 0) @\(Int(mode?.refreshRate ?? 0))Hz")
+        }
+        lines.append("")
+        lines.append("--- Audio outputs ---")
+        if let out = defaultOutputSnapshot() {
+            lines.append("default: \(out.name) uid=\(out.uid) transport=\(out.transport) channels=\(out.outputChannels)")
+        } else {
+            lines.append("default: (none)")
+        }
+        lines.append("")
+        lines.append("--- Log tail (last 200 lines) ---")
+        if let log = try? String(contentsOfFile: logFile, encoding: .utf8) {
+            let tail = log.split(separator: "\n").suffix(200).joined(separator: "\n")
+            lines.append(tail)
+        } else {
+            lines.append("(no log file)")
+        }
+        let text = lines.joined(separator: "\n")
+
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        let path = NSHomeDirectory() + "/Desktop/AudioFix-diagnostics-\(fmt.string(from: Date())).txt"
+        do {
+            try text.write(toFile: path, atomically: true, encoding: .utf8)
+            awlog("diagnostics exported: \(path)")
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        } catch {
+            awlog("diagnostics export failed: \(error)")
+        }
+    }
+
     private func buildMenu() {
         let m = NSMenu()
 
@@ -756,6 +937,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // ④ Actions
         m.addItem(menuItem(t("fix"), action: #selector(fixManual), key: "f"))
         m.addItem(menuItem(t("off"), action: #selector(turnOffDisplay), key: "d"))
+        m.addItem(menuItem(t("export"), action: #selector(exportDiagnostics), key: "e"))
         m.addItem(NSMenuItem.separator())
 
         // ⑤ Toggles (settings, at the bottom)
@@ -768,6 +950,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let la = menuItem(t("login"), action: #selector(toggleLaunchAtLogin), key: "l")
         la.tag = 6
         m.addItem(la)
+        let notify = menuItem(t("notify"), action: #selector(toggleNotify), key: "n")
+        notify.tag = 12
+        m.addItem(notify)
         m.addItem(NSMenuItem.separator())
 
         // ⑥ Language switch + version display
@@ -778,6 +963,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let verItem = menuItem("\(t("version")) \(appVersion)", action: #selector(openGitHub), key: "")
         verItem.tag = 10
         m.addItem(verItem)
+        let updItem = menuItem(t("updateAvail"), action: #selector(openReleases), key: "")
+        updItem.tag = 11
+        m.addItem(updItem)
         m.addItem(NSMenuItem.separator())
 
         m.addItem(menuItem(t("quit"), action: #selector(quitApp), key: "q"))
@@ -875,9 +1063,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusMenu.item(withTag: 4)?.state = autoFix ? .on : .off
         statusMenu.item(withTag: 5)?.state = preventSleep ? .on : .off
         statusMenu.item(withTag: 6)?.state = isLaunchAtLogin() ? .on : .off
+        statusMenu.item(withTag: 12)?.state = notifyEnabled ? .on : .off
         (statusMenu.item(withTag: 7)?.view as? IconPickerView)?.setSelected(iconStyle)
         statusMenu.item(withTag: 10)?.attributedTitle =
             styledTitle(eggActive ? "bilibili (゜-゜)つロ 干杯~" : "\(t("version")) \(appVersion)")
+        if let v = updateAvailableVersion {
+            let item = statusMenu.item(withTag: 11)
+            item?.isHidden = false
+            item?.attributedTitle = styledTitle("⬆️ \(t("updateAvail")) \(v)")
+        } else {
+            statusMenu.item(withTag: 11)?.isHidden = true
+        }
 
         guard let button = statusItem.button else { return }
         button.image = statusImage()
@@ -1314,8 +1510,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.recoveryRetryWorkItem = retry
                     DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: retry)
                 } else {
+                    // Terminal state: notify once (success or exhausted retries).
                     self.fixing = false
                     self.suppressUntil = Date().addingTimeInterval(self.suppressInterval)
+                    if self.isStuck {
+                        self.sendNotification(title: self.t("fixFail"), body: self.t("fixFailBody"), success: false)
+                    } else {
+                        self.sendNotification(title: self.t("fixOK"), body: self.t("fixOKBody"), success: true)
+                    }
                 }
                 self.refreshUI()
             }

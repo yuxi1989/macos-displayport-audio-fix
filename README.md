@@ -63,7 +63,10 @@ Typical recovery time after waking: **under 40 seconds**, no manual intervention
 - 🌙 **Turn display off** — one-click display sleep (`pmset displaysleepnow`);
   on wake, auto fix restores DP audio automatically
 - 🌐 **Bilingual menu** — switch English / 中文 from the menu; preference persists
-- 🏷️ **Version display** — current version shown at the bottom of the menu
+- 🏷️ **Version display** — current version shown at the bottom of the menu; click it to open the GitHub project
+- 🔔 **Fix notifications** — optional macOS notification on every completed recovery (success or failure); grant permission once in System Settings → Notifications; toggle from the menu
+- 📤 **Diagnostics export** — one menu click saves a report (system version, display modes, audio devices, last 200 log lines) to the Desktop
+- ⬆️ **Auto update check** — silently checks GitHub Releases on launch and every 6 h; a menu item appears when a newer version is available
 - 🖱️ **Right-click menu bar icon** to open the menu; left-click does nothing; double-click triggers a small Bilibili easter egg; triple-click fires a random fullscreen easter egg (10 effects, click-through overlay, auto-dismiss)
 
 ## Requirements
@@ -106,7 +109,7 @@ MIT — see `LICENSE`. `m1ddc` is bundled under its own MIT license, see
 
 **修复原理**：把默认输出设备的采样率在 48000 → 44100 → 48000 之间切换一次，强制 macOS 重建 DCP 音频引擎，无需断电重启显示器。
 
-**功能**：唤醒事件驱动自动检测（约 2 秒内）→ 自动切采样率修复（实测唤醒后约 36 秒恢复）；显示器仍可正常睡眠。附带 DDC 音量滑块（针对系统音量条无效的 DP 显示器）、状态栏音量角标、开机自启、图标样式切换、菜单中英切换、版本号显示。右键菜单栏图标展开菜单，左键单击无响应，双击触发小彩蛋，三击随机触发 10 种满屏彩蛋之一（全屏覆盖不挡操作，2.8 秒自动消失）。
+**功能**：唤醒事件驱动自动检测（约 2 秒内）→ 自动切采样率修复（实测唤醒后约 36 秒恢复）；显示器热插拔后主动恢复；失败重试 2 次。附带 DDC 音量滑块（针对系统音量条无效的 DP 显示器）、状态栏音量角标、开机自启、图标样式切换、菜单中英切换、版本号显示（点击打开 GitHub）。修复结果系统通知（可开关）、一键导出诊断报告到桌面、自动检查更新（启动及每 6 小时，发现新版显示提示）。右键菜单栏图标展开菜单，左键单击无响应，双击触发小彩蛋，三击随机触发 10 种满屏彩蛋之一（全屏覆盖不挡操作，2.8 秒自动消失）。
 
 **安装**：`brew tap yuxi1989/tap && brew install --cask macos-displayport-audio-fix`，或从 [Releases](https://github.com/yuxi1989/macos-displayport-audio-fix/releases/latest) 下载已公证的 DMG 直接安装。
 
