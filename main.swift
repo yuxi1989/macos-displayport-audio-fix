@@ -10,7 +10,7 @@ import QuartzCore
 private enum L10n {
     static let table: [String: [String: String]] = [
         "en": [
-            "check": "Check now", "fix": "Fix audio now…", "off": "Turn display off",
+            "fix": "Fix audio now…", "off": "Turn display off",
             "auto": "Auto fix", "sleep": "Prevent display sleep", "login": "Launch at login",
             "quit": "Quit", "lang": "Language", "version": "Version",
             "stuck": "Status: audio stuck", "healthy": "Status: healthy",
@@ -18,7 +18,7 @@ private enum L10n {
             "tipStuck": "Audio stuck — click to retrain display", "tipHealthy": "Audio healthy",
         ],
         "zh": [
-            "check": "立即检查", "fix": "立即修复音频…", "off": "关闭显示器",
+            "fix": "立即修复音频…", "off": "关闭显示器",
             "auto": "自动修复", "sleep": "防止显示器休眠", "login": "开机自启",
             "quit": "退出", "lang": "语言", "version": "版本",
             "stuck": "状态：音频卡死", "healthy": "状态：正常",
@@ -44,8 +44,8 @@ private func awlog(_ msg: String) {
 // audio engine to rebuild (workaround for the macOS 27 DP audio loss after display sleep).
 //
 // Key design decisions:
-//   1) Event-driven: probe audio ~2s after display/system wake notifications instead of
-//      waiting for the 30s fallback poll. Re-check delay 3s, cooldown 20s.
+//   1) Event-driven: probe audio after wake and display reconfiguration events instead of
+//      waiting for the 30s fallback poll. Display hot-plug gets a proactive retrain.
 //   2) Launch at login: menu toggle installs/removes a LaunchAgent.
 //   3) Status bar icon styles: selectable from the menu, persisted via UserDefaults.
 
@@ -548,6 +548,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var fixing = false
     private var suppressUntil = Date()
     private var wakeCheckPending = false
+    private var displayCheckWorkItem: DispatchWorkItem?
+    private var recoveryRetryWorkItem: DispatchWorkItem?
+    private var recoveryRetries = 0
+    private var knownGoodOutputUID = ""
+    private var knownGoodOutputName = ""
+
+    private struct AudioOutputSnapshot {
+        let id: AudioDeviceID
+        let uid: String
+        let name: String
+        let transport: UInt32
+        let outputChannels: UInt32
+    }
 
     // DDC volume: auto-detect the first external display with a non-empty AN Serial (DDC-capable)
     private var ddcSerial = ""
@@ -568,6 +581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.setActivationPolicy(.accessory)
         if preventSleep { startPreventSleep() }
         registerWakeObserver()
+        registerDisplayObserver()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         installStatusItemClickHandling()
         buildMenu()
@@ -600,6 +614,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // Display hot-plug can silently break the existing DP audio timeline. AppKit's screen
+    // parameters notification covers both unplug and plug; debounce until topology settles.
+    private func registerDisplayObserver() {
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                                object: nil, queue: .main) { [weak self] _ in
+            self?.onDisplayReconfiguration()
+        }
+    }
+
+    private func onDisplayReconfiguration() {
+        displayCheckWorkItem?.cancel()
+        awlog("display reconfiguration → check in 3s")
+        let work = DispatchWorkItem { [weak self] in
+            self?.runCheck(forceRecovery: true, reason: "display reconfiguration")
+        }
+        displayCheckWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+
     // Uniform 18pt line height for menu text items (compact look)
     private func styledTitle(_ s: String) -> NSAttributedString {
         let p = NSMutableParagraphStyle()
@@ -622,6 +655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var iconTaps = 0
     private var iconTapTimer: Timer?
     private var eggWindow: NSWindow?
+    private var eggDismissTimer: Timer?
     private func installStatusItemClickHandling() {
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self = self,
@@ -649,6 +683,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else if n >= 3 { showFullscreenEgg() }
     }
     private func showFullscreenEgg() {
+        eggDismissTimer?.invalidate()
+        eggWindow?.orderOut(nil)
+        eggWindow = nil
+
         let screen = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let win = EggWindow(contentRect: screen, styleMask: .borderless, backing: .buffered, defer: false)
         win.level = .screenSaver
@@ -664,15 +702,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSAnimationContext.runAnimationGroup { $0.duration = 0.18; win.animator().alphaValue = 1 }
         eggSound?.stop(); eggSound?.play()
         awlog("fullscreen easter egg #\(picked)")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
-            guard let self = self, self.eggWindow === win else { return }
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.35
-                win.animator().alphaValue = 0
-            }) {
-                win.orderOut(nil)
-                if self.eggWindow === win { self.eggWindow = nil }
+        // Do not rely on NSAnimationContext completion: it can stay pending on an
+        // accessory-app overlay and leave the click-through window on screen forever.
+        eggDismissTimer = Timer.scheduledTimer(withTimeInterval: 2.8, repeats: false) { [weak self] _ in
+            win.orderOut(nil)
+            if self?.eggWindow === win {
+                self?.eggWindow = nil
+                self?.eggDismissTimer = nil
             }
+            awlog("fullscreen easter egg dismissed")
+        }
+    }
+
+    @objc private func openGitHub() {
+        if let url = URL(string: "https://github.com/yuxi1989/macos-displayport-audio-fix") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -710,7 +754,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(NSMenuItem.separator())
 
         // ④ Actions
-        m.addItem(menuItem(t("check"), action: #selector(check), key: "c"))
         m.addItem(menuItem(t("fix"), action: #selector(fixManual), key: "f"))
         m.addItem(menuItem(t("off"), action: #selector(turnOffDisplay), key: "d"))
         m.addItem(NSMenuItem.separator())
@@ -732,7 +775,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 action: #selector(toggleLanguage), key: "")
         langItem.tag = 9
         m.addItem(langItem)
-        let verItem = menuItem("\(t("version")) \(appVersion)", action: nil, key: "")
+        let verItem = menuItem("\(t("version")) \(appVersion)", action: #selector(openGitHub), key: "")
         verItem.tag = 10
         m.addItem(verItem)
         m.addItem(NSMenuItem.separator())
@@ -909,7 +952,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshUI()
     }
 
-    // true = audio engine healthy
+    private func defaultOutputSnapshot() -> AudioOutputSnapshot? {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var id = AudioDeviceID(0)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &id) == noErr, id != 0 else {
+            return nil
+        }
+
+        var uid: Unmanaged<CFString>?
+        address.mSelector = kAudioDevicePropertyDeviceUID
+        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &uid) == noErr else { return nil }
+        let uidValue = uid?.takeRetainedValue() as String? ?? ""
+
+        var name: Unmanaged<CFString>?
+        address.mSelector = kAudioObjectPropertyName
+        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        AudioObjectGetPropertyData(id, &address, 0, nil, &size, &name)
+
+        var transport = UInt32(0)
+        address.mSelector = kAudioDevicePropertyTransportType
+        size = UInt32(MemoryLayout<UInt32>.size)
+        AudioObjectGetPropertyData(id, &address, 0, nil, &size, &transport)
+
+        address.mSelector = kAudioDevicePropertyStreamConfiguration
+        address.mScope = kAudioObjectPropertyScopeOutput
+        guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr else { return nil }
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { buffer.deallocate() }
+        let bufferList = buffer.assumingMemoryBound(to: AudioBufferList.self)
+        let channels = AudioObjectGetPropertyData(id, &address, 0, nil, &size, bufferList) == noErr
+            ? UnsafeMutableAudioBufferListPointer(bufferList).reduce(UInt32(0)) { $0 + $1.mNumberChannels }
+            : 0
+
+        return AudioOutputSnapshot(id: id, uid: uidValue,
+                                   name: name?.takeRetainedValue() as String? ?? "?",
+                                   transport: transport, outputChannels: channels)
+    }
+
+    private func rememberHealthyOutput() {
+        guard let output = defaultOutputSnapshot(), !output.uid.isEmpty,
+              output.transport == kAudioDeviceTransportTypeDisplayPort
+                || output.transport == kAudioDeviceTransportTypeHDMI
+                || output.transport == kAudioDeviceTransportTypeThunderbolt,
+              output.outputChannels > 0 else { return }
+        if knownGoodOutputUID != output.uid {
+            knownGoodOutputUID = output.uid
+            knownGoodOutputName = output.name
+            awlog("remembered healthy output: \(output.name) uid=\(output.uid) channels=\(output.outputChannels)")
+        }
+    }
+
+    // If hot-plug moved the default endpoint away from the last known display-audio device,
+    // switch back before retraining. Device IDs can change across hot-plug, so match by UID.
+    private func restoreKnownGoodOutputIfNeeded() {
+        guard !knownGoodOutputUID.isEmpty else { return }
+        if defaultOutputSnapshot()?.uid == knownGoodOutputUID { return }
+
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return }
+
+        for id in ids {
+            var uid: Unmanaged<CFString>?
+            address.mSelector = kAudioDevicePropertyDeviceUID
+            var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            guard AudioObjectGetPropertyData(id, &address, 0, nil, &uidSize, &uid) == noErr,
+                  uid?.takeRetainedValue() as String? == knownGoodOutputUID else { continue }
+
+            address.mSelector = kAudioHardwarePropertyDefaultOutputDevice
+            var value = id
+            let result = AudioObjectSetPropertyData(system, &address, 0, nil,
+                                                    UInt32(MemoryLayout<AudioDeviceID>.size), &value)
+            awlog("restore output: \(knownGoodOutputName) result=\(result)")
+            return
+        }
+        awlog("restore output: \(knownGoodOutputName) not currently connected")
+    }
+
+    // true = audio engine can start; this alone can miss a silent DCP timeline failure.
     private func probeAudio() -> Bool {
         var au: AudioUnit?
         var desc = AudioComponentDescription(componentType: kAudioUnitType_Output,
@@ -941,6 +1073,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func check() {
+        runCheck(forceRecovery: false, reason: "periodic check")
+    }
+
+    private func runCheck(forceRecovery: Bool, reason: String) {
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm:ss"
         lastCheck = fmt.string(from: Date())
@@ -949,33 +1085,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if FileManager.default.fileExists(atPath: "/tmp/force_retime") {
             try? FileManager.default.removeItem(atPath: "/tmp/force_retime")
             awlog("force retime triggered (policy=\(NSApp.activationPolicy().rawValue))")
+            guard !fixing else { return }
             fixing = true
-            retimeDisplay()
+            retimeDisplay(reason: "forced debug retime")
             return
         }
 
-        if Date() < suppressUntil { return }
+        // A topology change is a new event, not part of the previous fix cooldown.
+        if forceRecovery { suppressUntil = Date() }
+        guard Date() >= suppressUntil else { return }
 
-        let stuck = !probeAudio() || FileManager.default.fileExists(atPath: "/tmp/force_stuck")
-        isStuck = stuck
-        awlog("check: stuck=\(stuck) autoFix=\(autoFix) fixing=\(fixing) suppress=\(Date() < suppressUntil)")
+        let healthy = probeAudio()
+        if healthy { rememberHealthyOutput() }
+        let forcedStuck = FileManager.default.fileExists(atPath: "/tmp/force_stuck")
+        isStuck = !healthy || forcedStuck
+        let shouldRecover = forceRecovery || isStuck
+        awlog("check: reason=\(reason) healthy=\(healthy) force=\(forceRecovery) autoFix=\(autoFix) fixing=\(fixing)")
         refreshUI()
 
-        if stuck && autoFix && !fixing {
-            fixing = true
-            awlog("scheduled recheck in \(Int(recheckDelay))s")
-            DispatchQueue.main.asyncAfter(deadline: .now() + recheckDelay) { [weak self] in
-                guard let self = self else { return }
-                let fs = FileManager.default.fileExists(atPath: "/tmp/force_stuck")
-                let still = !self.probeAudio() || fs
-                if fs { try? FileManager.default.removeItem(atPath: "/tmp/force_stuck") }
-                awlog("recheck: stillStuck=\(still)")
-                if still {
-                    self.retimeDisplay()
-                } else {
-                    self.fixing = false
-                    awlog("recheck recovered, skip")
-                }
+        guard shouldRecover && autoFix && !fixing else { return }
+        fixing = true
+
+        if forceRecovery {
+            // Probe can falsely report healthy during a silent hot-plug failure, so retrain once
+            // after the topology settles even when the endpoint still starts normally.
+            awlog("proactive recovery after display reconfiguration")
+            retimeDisplay(reason: reason)
+            return
+        }
+
+        awlog("scheduled recheck in \(Int(recheckDelay))s")
+        DispatchQueue.main.asyncAfter(deadline: .now() + recheckDelay) { [weak self] in
+            guard let self = self else { return }
+            let fs = FileManager.default.fileExists(atPath: "/tmp/force_stuck")
+            let still = !self.probeAudio() || fs
+            if fs { try? FileManager.default.removeItem(atPath: "/tmp/force_stuck") }
+            awlog("recheck: stillStuck=\(still)")
+            if still {
+                self.retimeDisplay(reason: reason)
+            } else {
+                self.fixing = false
+                if self.probeAudio() { self.rememberHealthyOutput() }
+                awlog("recheck recovered, skip")
             }
         }
     }
@@ -1123,14 +1274,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
 
-    private func retimeDisplay() {
+    private func retimeDisplay(reason: String) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
 
+            self.restoreKnownGoodOutputIfNeeded()
             // Primary fix: sample-rate switch forces the DCP audio engine rebuild
             // (verified effective for the stuck state after deep sleep wake)
             let sr = self.runCLI("setrate", [])
-            awlog("setrate: exit=\(sr.0) out=\(sr.1)")
+            awlog("setrate: reason=\(reason) exit=\(sr.0) out=\(sr.1)")
             Thread.sleep(forTimeInterval: 2)
 
             // Fallback: if the rate switch failed, wake the display + resolution cycle
@@ -1145,10 +1297,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             DispatchQueue.main.async {
                 self.fixCount += 1
-                self.suppressUntil = Date().addingTimeInterval(self.suppressInterval)
-                self.fixing = false
                 self.isStuck = !self.probeAudio()
-                awlog("after fix: stuck=\(self.isStuck) fixCount=\(self.fixCount)")
+                if !self.isStuck { self.rememberHealthyOutput() }
+                awlog("after fix: reason=\(reason) stuck=\(self.isStuck) retries=\(self.recoveryRetries) fixCount=\(self.fixCount)")
+
+                if self.isStuck && self.autoFix && self.recoveryRetries < 2 {
+                    self.recoveryRetries += 1
+                    self.suppressUntil = Date()
+                    awlog("schedule recovery retry \(self.recoveryRetries) in 5s")
+                    let owner = self
+                    let retry = DispatchWorkItem { [weak owner] in
+                        guard let owner = owner, owner.autoFix, !owner.fixing else { return }
+                        owner.fixing = true
+                        owner.retimeDisplay(reason: "retry \(owner.recoveryRetries)")
+                    }
+                    self.recoveryRetryWorkItem = retry
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: retry)
+                } else {
+                    self.fixing = false
+                    self.suppressUntil = Date().addingTimeInterval(self.suppressInterval)
+                }
                 self.refreshUI()
             }
         }
@@ -1156,8 +1324,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func fixManual() {
         guard !fixing else { return }
+        recoveryRetries = 0
+        recoveryRetryWorkItem?.cancel()
         fixing = true
-        retimeDisplay()
+        retimeDisplay(reason: "manual fix")
     }
 
     // One-click display off (pmset displaysleepnow). After the display wakes,

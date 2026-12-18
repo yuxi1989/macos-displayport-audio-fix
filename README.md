@@ -41,10 +41,12 @@ audio without power-cycling the display.
 
 SleepAudioFix automates this:
 
-1. **Event-driven detection** — listens for display wake notifications and probes
-   audio within ~2 seconds (light 30 s polling otherwise, near-zero resource use)
-2. **Auto fix** — if playback is stuck, switches the sample rate and re-probes in 3 s
-3. **Fallback** — if the rate switch fails, forces a display mode cycle instead
+1. **Event-driven detection** — listens for wake and display hot-plug notifications
+   (light 30 s polling otherwise, near-zero resource use)
+2. **Auto fix** — retrains after wake; after display reconfiguration, waits for the
+   topology to settle and proactively restores the last known display-audio output
+3. **Retry and fallback** — retries failed recovery twice; if the sample-rate switch
+   fails, forces a display mode cycle instead
 
 Typical recovery time after waking: **under 40 seconds**, no manual intervention.
 
@@ -57,7 +59,7 @@ Typical recovery time after waking: **under 40 seconds**, no manual intervention
   menu bar icon
 - 🎨 **8 status bar icon styles** — mono SF Symbols or colorful emoji
 - 🚀 **Launch at login** — optional LaunchAgent
-- ⚙️ **Manual controls** — "Check now" / "Fix audio now" from the menu
+- ⚙️ **Manual recovery** — "Fix audio now" from the menu
 - 🌙 **Turn display off** — one-click display sleep (`pmset displaysleepnow`);
   on wake, auto fix restores DP audio automatically
 - 🌐 **Bilingual menu** — switch English / 中文 from the menu; preference persists
