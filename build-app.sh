@@ -37,7 +37,16 @@ rm -f AudioFix displayretime setrate
 
 if [ -n "${SIGN_IDENTITY:-}" ]; then
   echo "→ Signing app bundle ($SIGN_IDENTITY)..."
-  codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+  # Native executable helpers in Resources are not recognized as nested code
+  # by --deep. Sign every helper explicitly before sealing the outer bundle.
+  for helper in displayretime setrate m1ddc; do
+    if [ -f "$APP/Contents/Resources/$helper" ]; then
+      codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/$helper"
+      codesign --verify --strict "$APP/Contents/Resources/$helper"
+    fi
+  done
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+  codesign --verify --deep --strict "$APP"
   echo "✓ Done: $(pwd)/$APP (Developer ID signed; notarize before distribution)"
 else
   echo "→ Signing app bundle (adhoc)..."
