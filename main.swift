@@ -526,16 +526,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     ]
     private var iconStyle = 0
 
-    // Target display = the widest active display by logical resolution (5K is 2560x1440,
-    // the secondary is 1920x1200). Do NOT use CGMainDisplayID(): from a CLI child process
-    // spawned by this app it points at the secondary display and the mode cycle hits the wrong screen.
+    // Target display = widest active EXTERNAL display by logical resolution.
+    // Prefer external over built-in: on MacBook Pro the built-in 3456x2234 panel is wider
+    // than a 2560x1440 external DP display, so max-width alone would cycle the wrong screen.
+    // Do NOT use CGMainDisplayID(): from a CLI child process it can point at another display.
     private var displayID: CGDirectDisplayID {
         var cnt: UInt32 = 0
         CGGetOnlineDisplayList(0, nil, &cnt)
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(cnt))
         CGGetOnlineDisplayList(cnt, &ids, &cnt)
-        let candidates = ids.filter { CGDisplayIsActive($0) != 0 }
-        let pool = candidates.isEmpty ? ids : candidates
+        let active = ids.filter { CGDisplayIsActive($0) != 0 }
+        let online = active.isEmpty ? ids : active
+        let external = online.filter { CGDisplayIsBuiltin($0) == 0 }
+        let pool = external.isEmpty ? online : external
         return pool.max(by: {
             (CGDisplayCopyDisplayMode($0)?.width ?? 0) < (CGDisplayCopyDisplayMode($1)?.width ?? 0)
         }) ?? CGMainDisplayID()
@@ -580,6 +583,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
     private var notificationAuthorized = false
 
+    // coreaudiod timeline failures are the real symptom of the macOS 27 DCP bug;
+    // monitor them as a second signal alongside the AudioUnit probe.
+    private var lastTimelineFailureAt = Date.distantPast
+    private var logScanCursor = Date()
+    private var logMonitorTimer: Timer?
+
     private struct AudioOutputSnapshot {
         let id: AudioDeviceID
         let uid: String
@@ -622,6 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         // Fix-result notifications
         UNUserNotificationCenter.current().delegate = self
         refreshNotificationAuthorization()
+        startCoreAudioLogMonitor()
         // Auto update check: 3s after launch, then every 6h.
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             self?.checkForUpdates()
@@ -701,7 +711,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                   event.window === button.window,
                   button.frame.contains(event.locationInWindow) else { return event }
             if event.type == .rightMouseDown {
-                self.statusItem.popUpMenu(self.statusMenu)
+                let b = button
+                self.statusMenu.popUp(positioning: nil,
+                                      at: NSPoint(x: 0, y: b.bounds.height + 4),
+                                      in: b)
                 return nil
             }
             self.countIconTap()
@@ -878,6 +891,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         lines.append("macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
         lines.append("Auto fix: \(autoFix), fixes so far: \(fixCount), stuck now: \(isStuck)")
         lines.append("Known-good output: \(knownGoodOutputName) uid=\(knownGoodOutputUID)")
+        lines.append("Target display ID: \(displayID)")
+        lines.append("Last coreaudiod timeline failure: \(lastTimelineFailureAt)")
         lines.append("")
         lines.append("--- Displays ---")
         var cnt: UInt32 = 0
@@ -987,7 +1002,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         m.addItem(menuItem(t("quit"), action: #selector(quitApp), key: "q"))
         statusMenu = m
         statusMenu.delegate = self
-        // No statusItem.menu: left-click must stay inert; right-click opens via popUpMenu.
+        // No statusItem.menu: left-click must stay inert; right-click opens via NSMenu.popUp.
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -1257,7 +1272,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         awlog("restore output: \(knownGoodOutputName) not currently connected")
     }
 
-    // true = audio engine can start; this alone can miss a silent DCP timeline failure.
+    // MARK: - coreaudiod timeline failure monitor
+    private func startCoreAudioLogMonitor() {
+        logScanCursor = Date()
+        logMonitorTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            self?.scanCoreAudioLogs()
+        }
+        DispatchQueue.global(qos: .utility).async { [weak self] in self?.scanCoreAudioLogs() }
+    }
+
+    private func stopCoreAudioLogMonitor() {
+        logMonitorTimer?.invalidate()
+        logMonitorTimer = nil
+    }
+
+    private func scanCoreAudioLogs() {
+        let cursor = logScanCursor
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let startFmt = DateFormatter()
+            startFmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+            p.arguments = [
+                "show", "--start", startFmt.string(from: cursor.addingTimeInterval(-1)),
+                "--style", "compact",
+                "--predicate", "process == \"coreaudiod\" AND (eventMessage CONTAINS[c] \"1937010544\" OR eventMessage CONTAINS[c] \"could not establish a timeline\" OR eventMessage CONTAINS[c] \"stopIOEngineGated\")"
+            ]
+            let pipe = Pipe()
+            p.standardOutput = pipe; p.standardError = pipe
+            do { try p.run() } catch { return }
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            p.waitUntilExit()
+            guard !out.isEmpty else { return }
+
+            let tsFmt = DateFormatter()
+            tsFmt.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSSSS"
+            var newest = cursor
+            var found = false
+            for line in out.split(separator: "\n") {
+                guard line.count >= 26 else { continue }
+                guard let ts = tsFmt.date(from: String(line.prefix(26))) else { continue }
+                if ts > cursor {
+                    newest = max(newest, ts)
+                    found = true
+                }
+            }
+            DispatchQueue.main.async {
+                self.logScanCursor = max(self.logScanCursor, newest)
+                if found {
+                    self.lastTimelineFailureAt = Date()
+                    awlog("coreaudiod timeline failure detected")
+                }
+            }
+        }
+    }
+
+    private func defaultOutputIsRunning() -> Bool {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var id = AudioDeviceID(0)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &id) == noErr, id != 0 else {
+            return true
+        }
+        var running: UInt32 = 0
+        address.mSelector = kAudioDevicePropertyDeviceIsRunning
+        size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &running) == noErr else {
+            return true   // property unsupported: fail open
+        }
+        return running != 0
+    }
+
+    // AudioUnit start + device-is-running + recent coreaudiod timeline failure.
+    // AudioUnit alone misses silent DCP failures where StartIO returns noErr but the
+    // device never actually runs (`Device ... is not running` / error 1937010544).
     private func probeAudio() -> Bool {
         var au: AudioUnit?
         var desc = AudioComponentDescription(componentType: kAudioUnitType_Output,
@@ -1285,10 +1378,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                              UInt32(MemoryLayout<AURenderCallbackStruct>.size))
 
         let result = AudioOutputUnitStart(unit)
+        let running = result == noErr ? defaultOutputIsRunning() : false
         if result == noErr { AudioOutputUnitStop(unit) }
         AudioUnitUninitialize(unit)
         AudioComponentInstanceDispose(unit)
-        return result == noErr
+        let recentTimelineFailure = Date().timeIntervalSince(lastTimelineFailureAt) < 12
+        return result == noErr && running && !recentTimelineFailure
     }
 
     @objc private func check() {
@@ -1300,24 +1395,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         fmt.dateFormat = "HH:mm:ss"
         lastCheck = fmt.string(from: Date())
 
-        // Debug trigger: when /tmp/force_retime exists, run one retrain unconditionally (verifies CG permissions)
-        if FileManager.default.fileExists(atPath: "/tmp/force_retime") {
-            try? FileManager.default.removeItem(atPath: "/tmp/force_retime")
-            awlog("force retime triggered (policy=\(NSApp.activationPolicy().rawValue))")
-            guard !fixing else { return }
-            fixing = true
-            retimeDisplay(reason: "forced debug retime")
-            return
-        }
-
         // A topology change is a new event, not part of the previous fix cooldown.
         if forceRecovery { suppressUntil = Date() }
         guard Date() >= suppressUntil else { return }
 
         let healthy = probeAudio()
         if healthy { rememberHealthyOutput() }
-        let forcedStuck = FileManager.default.fileExists(atPath: "/tmp/force_stuck")
-        isStuck = !healthy || forcedStuck
+        isStuck = !healthy
         let shouldRecover = forceRecovery || isStuck
         awlog("check: reason=\(reason) healthy=\(healthy) force=\(forceRecovery) autoFix=\(autoFix) fixing=\(fixing)")
         refreshUI()
@@ -1337,9 +1421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         awlog("scheduled recheck in \(Int(recheckDelay))s")
         DispatchQueue.main.asyncAfter(deadline: .now() + recheckDelay) { [weak self] in
             guard let self = self else { return }
-            let fs = FileManager.default.fileExists(atPath: "/tmp/force_stuck")
-            let still = !self.probeAudio() || fs
-            if fs { try? FileManager.default.removeItem(atPath: "/tmp/force_stuck") }
+            let still = !self.probeAudio()
             awlog("recheck: stillStuck=\(still)")
             if still {
                 self.retimeDisplay(reason: reason)
@@ -1594,7 +1676,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         prefs.set(autoFix, forKey: "autoFix")
         refreshUI()
     }
-    @objc private func quitApp() { stopPreventSleep(); NSApp.terminate(nil) }
+    @objc private func quitApp() {
+        stopPreventSleep()
+        stopCoreAudioLogMonitor()
+        NSApp.terminate(nil)
+    }
 
     // Self-test: verify that a CLI child process forked from this process / in-process CG
     // can actually change the display mode.
