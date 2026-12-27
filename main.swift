@@ -44,6 +44,21 @@ private func L(_ key: String, _ lang: String) -> String {
 
 private let logFile = "/tmp/audiowake.log"
 private let maxLogBytes = 2 * 1024 * 1024
+// Shared-lock snapshot so diagnostics export never reads a half-written or half-trimmed line.
+private func readLogSnapshot() -> String? {
+    let fd = open(logFile, O_RDONLY)
+    guard fd >= 0 else { return nil }
+    flock(fd, LOCK_SH)
+    defer { flock(fd, LOCK_UN); close(fd) }
+    var data = Data()
+    var buf = [UInt8](repeating: 0, count: 64 * 1024)
+    while true {
+        let n = read(fd, &buf, buf.count)
+        if n <= 0 { break }
+        data.append(buf, count: n)
+    }
+    return String(data: data, encoding: .utf8)
+}
 private func awlog(_ msg: String) {
     // flock protects concurrent writes from multiple app instances; NSLock alone is process-local.
     let fd = open(logFile, O_WRONLY | O_CREAT | O_APPEND, 0o644)
@@ -584,8 +599,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var fixCount = 0
 
     private var fixing = false
+    private var manualFixInFlight = false
     private var suppressUntil = Date()
     private var wakeCheckPending = false
+    private var ddcResetWorkItem: DispatchWorkItem?
     private var displayCheckWorkItem: DispatchWorkItem?
     private var recoveryRetryWorkItem: DispatchWorkItem?
     private var recoveryRetries = 0
@@ -632,11 +649,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     // Launch-at-login LaunchAgent
     private let agentLabel = "com.local.audiofix"
     private var agentPath: String { NSHomeDirectory() + "/Library/LaunchAgents/com.local.audiofix.plist" }
+    private var launchAtLoginOn = false   // cached; verified on menu open and toggle
     // A plist pointing at an old app location is not "enabled" for this build.
     private func isLaunchAtLogin() -> Bool {
         guard let dict = NSDictionary(contentsOfFile: agentPath),
-              let args = dict["ProgramArguments"] as? [String] else { return false }
-        return args.contains(Bundle.main.bundlePath)
+              let args = dict["ProgramArguments"] as? [String],
+              args.contains(Bundle.main.bundlePath) else { return false }
+        // A plist can exist on disk yet be disabled via `launchctl disable`.
+        let disabled = runLaunchctl(["print-disabled", "gui/\(getuid())"])
+        guard disabled.contains("exit=0") else { return false }
+        for line in disabled.split(separator: "\n") {
+            if line.contains("\"\(agentLabel)\"") && line.contains("=> true") { return false }
+        }
+        return true
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -644,13 +669,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         if iconStyle < 0 || iconStyle >= iconStyles.count { iconStyle = 0 }
         autoFix = loadBoolPreference("autoFix", default: true)
         preventSleep = loadBoolPreference("preventSleep", default: false)
-        awlog("app started, displayID=\(displayID), preventSleep=\(preventSleep), poll=\(Int(pollInterval))s")
+        awlog("app started, displayID=\(displayID), preventSleep=\(preventSleep), poll=\(Int(pollInterval))s, launchAtLogin=\(launchAtLoginOn)")
         NSApp.setActivationPolicy(.accessory)
         if preventSleep { startPreventSleep() }
         registerWakeObserver()
         registerDisplayObserver()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         installStatusItemClickHandling()
+        launchAtLoginOn = isLaunchAtLogin()
         buildMenu()
         refreshUI()
         refreshVolume()   // read volume once at startup so the badge shows immediately
@@ -702,13 +728,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func onDisplayReconfiguration() {
+        ddcResetWorkItem?.cancel()
         displayCheckWorkItem?.cancel()
         awlog("display reconfiguration → check in 3s")
-        let work = DispatchWorkItem { [weak self] in
+        // DDC cache invalidation must run regardless of the auto-fix toggle:
+        // turning auto-fix off must not leave the volume slider bound to an old display.
+        let ddcWork = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            // A different display may now be connected: invalidate the cached DDC serial.
             self.ddcSerial = ""
             self.refreshVolume()
+        }
+        ddcResetWorkItem = ddcWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: ddcWork)
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.autoFix else { return }
             self.runCheck(forceRecovery: true, reason: "display reconfiguration")
         }
         displayCheckWorkItem = work
@@ -953,7 +987,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
         lines.append("")
         lines.append("--- Log tail (last 200 lines) ---")
-        if let log = try? String(contentsOfFile: logFile, encoding: .utf8) {
+        if let log = readLogSnapshot() {
             let tail = log.split(separator: "\n").suffix(200).joined(separator: "\n")
             lines.append(tail)
         } else {
@@ -1048,6 +1082,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        launchAtLoginOn = isLaunchAtLogin()
         refreshVolume()
     }
 
@@ -1135,7 +1170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         statusMenu.item(withTag: 3)?.attributedTitle = styledTitle("\(t("fixes")) \(fixCount)")
         statusMenu.item(withTag: 4)?.state = autoFix ? .on : .off
         statusMenu.item(withTag: 5)?.state = preventSleep ? .on : .off
-        statusMenu.item(withTag: 6)?.state = isLaunchAtLogin() ? .on : .off
+        statusMenu.item(withTag: 6)?.state = launchAtLoginOn ? .on : .off
         statusMenu.item(withTag: 12)?.state = notifyEnabled ? .on : .off
         statusMenu.item(withTag: 12)?.attributedTitle = styledTitle(
             notifyEnabled && !notificationAuthorized
@@ -1188,7 +1223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     @objc private func toggleLaunchAtLogin() {
         let fm = FileManager.default
-        let installed = isLaunchAtLogin()
+        let installed = launchAtLoginOn
         if fm.fileExists(atPath: agentPath) && !installed {
             // Stale agent from an older app location: clean it up before installing.
             let a = runLaunchctl(["bootout", "gui/\(getuid())", agentPath])
@@ -1236,6 +1271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 awlog("launchAtLogin write error: \(error)")
             }
         }
+        launchAtLoginOn = isLaunchAtLogin()
         refreshUI()
     }
 
@@ -1629,7 +1665,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             }
             flushBlock()
             let found = matched.isEmpty ? firstValid : matched
-            awlog("ddc detect serial: target=\(targetID) exit=\(r.0) found=\(found.isEmpty ? "none" : found)")
+            let via = found.isEmpty ? "none" : (matched.isEmpty ? "fallback" : "matched")
+            awlog("ddc detect serial: target=\(targetID) exit=\(r.0) via=\(via) found=\(found.isEmpty ? "none" : found)")
             DispatchQueue.main.async {
                 self.ddcSerial = found
                 self.ddcDetecting = false
@@ -1753,12 +1790,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                     DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: retry)
                 } else {
                     // Terminal state: notify once (success or exhausted retries).
+                    // If auto-fix was turned off mid-repair, stay quiet unless this was
+                    // an explicit manual fix.
+                    let shouldNotify = self.manualFixInFlight || self.autoFix
+                    self.manualFixInFlight = false
                     self.fixing = false
                     self.suppressUntil = Date().addingTimeInterval(self.suppressInterval)
-                    if self.isStuck {
-                        self.sendNotification(title: self.t("fixFail"), body: self.t("fixFailBody"))
+                    if shouldNotify {
+                        if self.isStuck {
+                            self.sendNotification(title: self.t("fixFail"), body: self.t("fixFailBody"))
+                        } else {
+                            self.sendNotification(title: self.t("fixOK"), body: self.t("fixOKBody"))
+                        }
                     } else {
-                        self.sendNotification(title: self.t("fixOK"), body: self.t("fixOKBody"))
+                        awlog("result notification skipped — auto-fix disabled during repair")
                     }
                 }
                 self.refreshUI()
@@ -1770,6 +1815,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         guard !fixing else { return }
         beginRecoveryCycle()
         fixing = true
+        manualFixInFlight = true
         retimeDisplay(reason: "manual fix")
     }
 
@@ -1800,6 +1846,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             recoveryRetryWorkItem = nil
             displayCheckWorkItem?.cancel()
             displayCheckWorkItem = nil
+            // Keep ddcResetWorkItem: an in-flight hot-plug DDC re-detect must still finish.
+            manualFixInFlight = false
             fixing = false
             suppressUntil = Date()
         }

@@ -17,6 +17,8 @@ cp AudioFix "$APP/Contents/MacOS/"
 cp displayretime setrate "$APP/Contents/Resources/"
 cp vendor/bili_tick.wav vendor/bili_egg.wav "$APP/Contents/Resources/"
 cp vendor/AudioFix.icns "$APP/Contents/Resources/"
+# Include licenses in the app bundle for redistributable DMG/packaging compliance.
+cp LICENSE LICENSE-m1ddc.txt "$APP/Contents/Resources/"
 # m1ddc: vendor the binary in the repo; fall back to a system install
 M1DDC=""
 for p in "$(dirname "$0")/vendor/m1ddc" /opt/homebrew/bin/m1ddc /usr/local/bin/m1ddc "$(command -v m1ddc 2>/dev/null)"; do
