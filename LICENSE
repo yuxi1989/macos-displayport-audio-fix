@@ -1,16 +1,29 @@
-MIT License
+MIT-style Non-Commercial License (MIT-NC)
 
 Copyright (c) 2026 Xiaoyu Zhu
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+of the portions of this software and associated documentation files owned by
+the copyright holder (the "Software"), to use, copy, modify, merge, publish,
+distribute and sublicense the Software solely for non-commercial purposes,
+subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. The above copyright notice and this permission notice shall be included
+   in all copies or substantial portions of the Software. Any redistribution
+   or sublicense of the Software under this license must preserve these
+   non-commercial restrictions.
+
+2. Non-commercial purposes are purposes not primarily intended for or directed
+   toward commercial advantage or monetary compensation. Commercial use,
+   including use in commercial business operations, sale, paid distribution,
+   bundling with a commercial product or service, or incorporation into a
+   commercial offering, requires separate prior written permission from the
+   copyright holder. This license grants no such commercial permission.
+
+3. This license does not apply to third-party components, which remain
+   subject to their respective licenses. It does not revoke or restrict
+   rights already granted under the MIT License for versions previously
+   distributed under that license.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
