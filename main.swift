@@ -21,6 +21,7 @@ private enum L10n {
             "update": "Check for updates", "updateAvail": "Update available",
             "fixOK": "Audio is back! (゜-゜)つロ", "fixOKBody": "Display audio is restored. Cheers~ 🍻",
             "fixFail": "Audio recovery failed", "fixFailBody": "Retries exhausted. Check the cable or use \"Fix audio now…\" in the menu bar.",
+            "exportFail": "Diagnostics export failed", "exportFailBody": "Could not write the report to the Desktop. Check file permissions.",
         ],
         "zh": [
             "fix": "立即修复音频…", "off": "关闭显示器",
@@ -33,6 +34,7 @@ private enum L10n {
             "update": "检查更新", "updateAvail": "发现新版本",
             "fixOK": "音频回来啦！(゜-゜)つロ", "fixOKBody": "显示器音频已恢复，干杯~ 🍻",
             "fixFail": "自动修复失败", "fixFailBody": "已重试仍无音频，请检查线缆或点击菜单栏「立即修复音频…」",
+            "exportFail": "诊断报告导出失败", "exportFailBody": "无法写入桌面，请检查文件权限。",
         ],
     ]
 }
@@ -42,10 +44,12 @@ private func L(_ key: String, _ lang: String) -> String {
 
 private let logFile = "/tmp/audiowake.log"
 private let maxLogBytes = 2 * 1024 * 1024
-private let logLock = NSLock()
 private func awlog(_ msg: String) {
-    logLock.lock()
-    defer { logLock.unlock() }
+    // flock protects concurrent writes from multiple app instances; NSLock alone is process-local.
+    let fd = open(logFile, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+    guard fd >= 0 else { return }
+    flock(fd, LOCK_EX)
+    defer { flock(fd, LOCK_UN); close(fd) }
     let fm = FileManager.default
     // Keep the log bounded: trim to the last 256 KB on a line boundary.
     if let attrs = try? fm.attributesOfItem(atPath: logFile),
@@ -55,12 +59,12 @@ private func awlog(_ msg: String) {
         var lineStart = start
         while lineStart < data.count && data[lineStart] != 10 { lineStart += 1 }
         if lineStart < data.count { lineStart += 1 }
-        try? data.subdata(in: lineStart..<data.count).write(to: URL(fileURLWithPath: logFile))
+        let tail = data.subdata(in: lineStart..<data.count)
+        try? tail.write(to: URL(fileURLWithPath: logFile))
+        _ = lseek(fd, 0, SEEK_END)
     }
-    let s = "\(Date()) \(msg)\n"
-    if let h = FileHandle(forWritingAtPath: logFile) {
-        h.seekToEndOfFile(); h.write(Data(s.utf8)); h.closeFile()
-    } else { try? s.write(toFile: logFile, atomically: false, encoding: .utf8) }
+    let s = Data("\(Date()) \(msg)\n".utf8)
+    s.withUnsafeBytes { _ = write(fd, $0.baseAddress, s.count) }
 }
 
 // AudioFix — menu bar audio guardian
@@ -608,6 +612,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var logScanCursor = Date()
     private var logMonitorTimer: Timer?
     private var logScanInFlight = false
+    private var logScanSuccessCount = 0
 
     private struct AudioOutputSnapshot {
         let id: AudioDeviceID
@@ -627,7 +632,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     // Launch-at-login LaunchAgent
     private let agentLabel = "com.local.audiofix"
     private var agentPath: String { NSHomeDirectory() + "/Library/LaunchAgents/com.local.audiofix.plist" }
-    private func isLaunchAtLogin() -> Bool { FileManager.default.fileExists(atPath: agentPath) }
+    // A plist pointing at an old app location is not "enabled" for this build.
+    private func isLaunchAtLogin() -> Bool {
+        guard let dict = NSDictionary(contentsOfFile: agentPath),
+              let args = dict["ProgramArguments"] as? [String] else { return false }
+        return args.contains(Bundle.main.bundlePath)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         iconStyle = prefs.integer(forKey: "iconStyle")
@@ -846,10 +856,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     // explicitly enables notifications, and keep the menu state truthful.
     private func refreshNotificationAuthorization() {
         UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
-            let ok = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            let status = settings.authorizationStatus
+            let ok = status == .authorized
             DispatchQueue.main.async {
-                self?.notificationAuthorized = ok
-                self?.refreshUI()
+                guard let self = self else { return }
+                self.notificationAuthorized = ok
+                // Respect a system-level denial instead of showing "needs permission" forever.
+                if status == .denied && self.notifyEnabled { self.notifyEnabled = false }
+                self.refreshUI()
             }
         }
     }
@@ -883,8 +897,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
                 awlog("notification authorization granted=\(granted)")
                 DispatchQueue.main.async {
-                    self?.notificationAuthorized = granted
-                    self?.refreshUI()
+                    guard let self = self else { return }
+                    self.notificationAuthorized = granted
+                    if !granted { self.notifyEnabled = false }
+                    self.refreshUI()
                 }
             }
             return
@@ -954,6 +970,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
         } catch {
             awlog("diagnostics export failed: \(error)")
+            sendNotification(title: t("exportFail"), body: t("exportFailBody"))
         }
     }
 
@@ -1171,7 +1188,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     @objc private func toggleLaunchAtLogin() {
         let fm = FileManager.default
-        if isLaunchAtLogin() {
+        let installed = isLaunchAtLogin()
+        if fm.fileExists(atPath: agentPath) && !installed {
+            // Stale agent from an older app location: clean it up before installing.
+            let a = runLaunchctl(["bootout", "gui/\(getuid())", agentPath])
+            let b = runLaunchctl(["unload", "-w", agentPath])
+            try? fm.removeItem(atPath: agentPath)
+            awlog("launchAtLogin stale agent removed: bootout=\(a) unload=\(b)")
+        }
+        if installed {
             let a = runLaunchctl(["bootout", "gui/\(getuid())", agentPath])
             let b = runLaunchctl(["unload", "-w", agentPath])
             try? fm.removeItem(atPath: agentPath)
@@ -1322,48 +1347,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         logScanInFlight = true
         let cursor = logScanCursor
         let cycle = recoveryCycleID
+        let end = Date()
+        // Cap lookback so a prolonged log failure cannot make one scan replay hours of logs.
+        let start = max(cursor, end.addingTimeInterval(-600)).addingTimeInterval(-1)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
-            func finish(_ output: String?) {
+            func finish(_ output: String?, ok: Bool) {
                 DispatchQueue.main.async {
                     self.logScanInFlight = false
                     // Discard stale results from before a recovery cycle reset the cursor.
-                    guard self.recoveryCycleID == cycle,
-                          let out = output, !out.isEmpty else { return }
+                    guard self.recoveryCycleID == cycle, ok else { return }
+                    // Advance even on zero matches; otherwise every 10s would rescan
+                    // from app startup and grow without bound.
+                    self.logScanCursor = max(self.logScanCursor, end)
+                    let out = output ?? ""
+                    // --style compact emits millisecond precision: "2026-12-27 09:37:39.183 Df ..."
                     let tsFmt = DateFormatter()
-                    tsFmt.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSSSS"
-                    var newest = cursor
+                    tsFmt.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
                     var found = false
                     for line in out.split(separator: "\n") {
-                        guard line.count >= 26 else { continue }
-                        guard let ts = tsFmt.date(from: String(line.prefix(26))) else { continue }
-                        if ts > cursor {
-                            newest = max(newest, ts)
-                            found = true
-                        }
+                        guard line.count >= 23 else { continue }
+                        guard let ts = tsFmt.date(from: String(line.prefix(23))) else { continue }
+                        if ts > cursor { found = true; break }
                     }
-                    self.logScanCursor = max(self.logScanCursor, newest)
                     if found {
                         self.lastTimelineFailureAt = Date()
                         awlog("coreaudiod timeline failure detected")
                     }
+                    self.logScanSuccessCount += 1
+                    if self.logScanSuccessCount == 1 || self.logScanSuccessCount % 6 == 0 {
+                        awlog("coreaudiod log scan ok: matches=\(found) count=\(self.logScanSuccessCount)")
+                    }
                 }
             }
-            let startFmt = DateFormatter()
-            startFmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            let fmt = DateFormatter()
+            fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/log")
             p.arguments = [
-                "show", "--start", startFmt.string(from: cursor.addingTimeInterval(-1)),
+                "show", "--start", fmt.string(from: start), "--end", fmt.string(from: end),
                 "--style", "compact",
                 "--predicate", "process == \"coreaudiod\" AND (eventMessage CONTAINS[c] \"1937010544\" OR eventMessage CONTAINS[c] \"could not establish a timeline\" OR eventMessage CONTAINS[c] \"stopIOEngineGated\")"
             ]
             let pipe = Pipe()
             p.standardOutput = pipe; p.standardError = pipe
-            do { try p.run() } catch { finish(nil); return }
+            do { try p.run() } catch {
+                awlog("coreaudiod log scan spawn failed: \(error.localizedDescription)")
+                finish(nil, ok: false)
+                return
+            }
             let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             p.waitUntilExit()
-            finish(out)
+            if p.terminationStatus != 0 {
+                awlog("coreaudiod log scan exit=\(p.terminationStatus): \(out.prefix(200))")
+                finish(nil, ok: false)
+                return
+            }
+            finish(out, ok: true)
         }
     }
 
@@ -1509,10 +1549,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     // Declare user activity to wake the display. While asleep CGDisplayIsActive=false
     // and every CG configuration call gets rejected.
+    private var userActivityAssertion: IOPMAssertionID = 0
     private func wakeDisplay() {
-        var aid: IOPMAssertionID = 0
+        if userActivityAssertion != 0 {
+            IOPMAssertionRelease(userActivityAssertion)
+            userActivityAssertion = 0
+        }
         IOPMAssertionDeclareUserActivity("AudioFix: wake display for DP retrain" as CFString,
-                                         kIOPMUserActiveLocal, &aid)
+                                         kIOPMUserActiveLocal, &userActivityAssertion)
     }
 
     // Poll until the target display is active, up to timeout seconds.
@@ -1525,19 +1569,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             Thread.sleep(forTimeInterval: 0.5)
         }
         return CGDisplayIsActive(did) != 0
-    }
-
-    @discardableResult
-    private func applyMode(_ mode: CGDisplayMode) -> Bool {
-        var conf: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&conf) == CGError.success, let c = conf else {
-            awlog("applyMode: CGBegin FAILED")
-            return false
-        }
-        CGConfigureDisplayWithDisplayMode(c, displayID, mode, nil)
-        let err = CGCompleteDisplayConfiguration(c, .permanently)
-        awlog("applyMode \(mode.width)x\(mode.height)@\(Int(mode.refreshRate)): complete=\(err.rawValue)")
-        return err == CGError.success
     }
 
     // Run a CLI tool bundled in Resources, returns (exitCode, output)
@@ -1564,21 +1595,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         return runCLI("m1ddc", ["display", "serial=\(ddcSerial)"] + args)
     }
 
-    // Detection: a display with a non-(null) AN Serial in `m1ddc display list detailed` is DDC-capable
+    // Detection: prefer the DDC-capable display whose Display ID matches the target
+    // displayID; fall back to the first non-(null) AN Serial on other displays.
     private func detectDDCSerial(onDone: @escaping () -> Void) {
         if !ddcSerial.isEmpty || ddcDetecting { onDone(); return }
         ddcDetecting = true
+        let targetID = self.displayID
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            var found = ""
+            var firstValid = ""
+            var matched = ""
+            var blockSerial = ""
+            var blockID: UInt32 = 0
+            func flushBlock() {
+                guard !blockSerial.isEmpty, blockSerial != "(null)" else { return }
+                if firstValid.isEmpty { firstValid = blockSerial }
+                if blockID == targetID { matched = blockSerial }
+            }
             let r = self.runCLI("m1ddc", ["display", "list", "detailed"])
             for line in r.1.split(separator: "\n") {
-                if let range = line.range(of: "AN Serial:") {
-                    let v = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
-                    if !v.isEmpty && v != "(null)" { found = v; break }
+                let s = String(line)
+                if s.hasPrefix("[") {
+                    flushBlock()
+                    blockSerial = ""
+                    blockID = 0
+                }
+                if let range = s.range(of: "AN Serial:") {
+                    blockSerial = s[range.upperBound...].trimmingCharacters(in: .whitespaces)
+                } else if let range = s.range(of: "Display ID:") {
+                    let v = s[range.upperBound...].trimmingCharacters(in: .whitespaces)
+                    blockID = UInt32(v) ?? 0
                 }
             }
-            awlog("ddc detect serial: exit=\(r.0) found=\(found.isEmpty ? "none" : found)")
+            flushBlock()
+            let found = matched.isEmpty ? firstValid : matched
+            awlog("ddc detect serial: target=\(targetID) exit=\(r.0) found=\(found.isEmpty ? "none" : found)")
             DispatchQueue.main.async {
                 self.ddcSerial = found
                 self.ddcDetecting = false
@@ -1688,8 +1739,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                     let owner = self
                     let cycle = self.recoveryCycleID
                     let retry = DispatchWorkItem { [weak owner] in
-                        guard let owner = owner, owner.recoveryCycleID == cycle,
-                              owner.autoFix, !owner.fixing else { return }
+                        guard let owner = owner, owner.recoveryCycleID == cycle else { return }
+                        guard owner.autoFix else {
+                            owner.fixing = false
+                            owner.refreshUI()
+                            return
+                        }
+                        guard !owner.fixing else { return }
                         owner.fixing = true
                         owner.retimeDisplay(reason: "retry \(owner.recoveryRetries)")
                     }
@@ -1737,42 +1793,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc private func toggleAuto() {
         autoFix.toggle()
         prefs.set(autoFix, forKey: "autoFix")
+        if !autoFix {
+            // Cancel any in-flight recovery so `fixing` can never stay stuck true.
+            recoveryCycleID += 1
+            recoveryRetryWorkItem?.cancel()
+            recoveryRetryWorkItem = nil
+            displayCheckWorkItem?.cancel()
+            displayCheckWorkItem = nil
+            fixing = false
+            suppressUntil = Date()
+        }
         refreshUI()
     }
     @objc private func quitApp() {
+        if userActivityAssertion != 0 {
+            IOPMAssertionRelease(userActivityAssertion)
+            userActivityAssertion = 0
+        }
         stopPreventSleep()
         stopCoreAudioLogMonitor()
         NSApp.terminate(nil)
-    }
-
-    // Self-test: verify that a CLI child process forked from this process / in-process CG
-    // can actually change the display mode.
-    func selfTest() -> String {
-        var report = "policy=\(NSApp.activationPolicy().rawValue)\n"
-        if let cur = CGDisplayCopyDisplayMode(displayID),
-           let modes = CGDisplayCopyAllDisplayModes(displayID, nil) as? [CGDisplayMode],
-           let alt = modes.first(where: { m in
-               m.refreshRate == cur.refreshRate && (m.width != cur.width || m.height != cur.height)
-           }) {
-            let ok1 = applyMode(alt)
-            Thread.sleep(forTimeInterval: 2)
-            let ok2 = applyMode(cur)
-            report += "inprocess: alt=\(ok1) back=\(ok2)\n"
-        } else {
-            report += "inprocess: no mode/alt\n"
-        }
-        let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
-        let contents = URL(fileURLWithPath: exe).deletingLastPathComponent().deletingLastPathComponent()
-        let cli = contents.appendingPathComponent("Resources/displayretime").path
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: cli)
-        p.arguments = ["probe", "--id", "\(displayID)"]
-        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
-        do { try p.run() } catch { return report + "cli spawn error: \(error)" }
-        p.waitUntilExit()
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        report += "cli: exit=\(p.terminationStatus) \(out.trimmingCharacters(in: .whitespacesAndNewlines))"
-        return report
     }
 }
 
@@ -1780,14 +1820,4 @@ let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
-
-if CommandLine.arguments.contains("--selftest") {
-    let mode = CommandLine.arguments.contains("--regular") ? NSApplication.ActivationPolicy.regular : .accessory
-    app.setActivationPolicy(mode)
-    Thread.sleep(forTimeInterval: 1)
-    let r = delegate.selfTest()
-    print(r)
-    awlog("selftest:\n\(r)")
-    exit(0)
-}
 app.run()
