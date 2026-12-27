@@ -33,8 +33,12 @@ chmod +x "$APP/Contents/MacOS/AudioFix" "$APP/Contents/Resources/displayretime" 
 [ -f "$APP/Contents/Resources/m1ddc" ] && chmod +x "$APP/Contents/Resources/m1ddc"
 rm -f AudioFix displayretime setrate
 
-echo "→ Signing app bundle (adhoc)..."
-codesign --force --deep --sign - "$APP"
-
-echo "✓ Done: $(pwd)/$APP"
-echo "  Ad-hoc signed bundle; run it directly or via open $APP"
+if [ -n "${SIGN_IDENTITY:-}" ]; then
+  echo "→ Signing app bundle ($SIGN_IDENTITY)..."
+  codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+  echo "✓ Done: $(pwd)/$APP (Developer ID signed; notarize before distribution)"
+else
+  echo "→ Signing app bundle (adhoc)..."
+  codesign --force --deep --sign - "$APP"
+  echo "✓ Done: $(pwd)/$APP (ad-hoc signed; run directly or via open $APP)"
+fi

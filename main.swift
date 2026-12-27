@@ -41,7 +41,22 @@ private func L(_ key: String, _ lang: String) -> String {
 }
 
 private let logFile = "/tmp/audiowake.log"
+private let maxLogBytes = 2 * 1024 * 1024
+private let logLock = NSLock()
 private func awlog(_ msg: String) {
+    logLock.lock()
+    defer { logLock.unlock() }
+    let fm = FileManager.default
+    // Keep the log bounded: trim to the last 256 KB on a line boundary.
+    if let attrs = try? fm.attributesOfItem(atPath: logFile),
+       let sz = attrs[.size] as? NSNumber, sz.intValue > maxLogBytes,
+       let data = try? Data(contentsOf: URL(fileURLWithPath: logFile)) {
+        let start = max(0, data.count - 256 * 1024)
+        var lineStart = start
+        while lineStart < data.count && data[lineStart] != 10 { lineStart += 1 }
+        if lineStart < data.count { lineStart += 1 }
+        try? data.subdata(in: lineStart..<data.count).write(to: URL(fileURLWithPath: logFile))
+    }
     let s = "\(Date()) \(msg)\n"
     if let h = FileHandle(forWritingAtPath: logFile) {
         h.seekToEndOfFile(); h.write(Data(s.utf8)); h.closeFile()
@@ -163,7 +178,7 @@ private final class VolumeView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         let dy = event.scrollingDeltaY
-        guard dy != 0 else { return }
+        guard slider.isEnabled, dy != 0 else { return }
         let cur = Int(slider.intValue)
         let next = max(0, min(100, cur + (dy > 0 ? 1 : -1)))
         guard next != cur else { return }
@@ -485,6 +500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var eggActive = false
     private var eggPhase = 0
     private var eggAnimTimer: Timer?
+    private var eggSession = 0
     private let eggIcons = ["📺", "🫘", "🍀", "🐧"]
     private let eggSound: NSSound? = {
         if let url = Bundle.main.url(forResource: "bili_egg", withExtension: "wav"),
@@ -496,6 +512,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         refreshUI()
     }
     private func triggerEgg() {
+        eggSession += 1
+        let session = eggSession
         eggActive = true
         eggPhase = 0
         eggSound?.stop(); eggSound?.play()
@@ -505,7 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                                             selector: #selector(eggTick), userInfo: nil, repeats: true)
         refreshUI()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.eggSession == session else { return }
             self.eggActive = false
             self.eggAnimTimer?.invalidate()
             self.eggAnimTimer = nil
@@ -567,6 +585,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var displayCheckWorkItem: DispatchWorkItem?
     private var recoveryRetryWorkItem: DispatchWorkItem?
     private var recoveryRetries = 0
+    private var recoveryCycleID = 0
     private var knownGoodOutputUID = ""
     private var knownGoodOutputName = ""
 
@@ -588,6 +607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var lastTimelineFailureAt = Date.distantPast
     private var logScanCursor = Date()
     private var logMonitorTimer: Timer?
+    private var logScanInFlight = false
 
     private struct AudioOutputSnapshot {
         let id: AudioDeviceID
@@ -675,7 +695,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         displayCheckWorkItem?.cancel()
         awlog("display reconfiguration → check in 3s")
         let work = DispatchWorkItem { [weak self] in
-            self?.runCheck(forceRecovery: true, reason: "display reconfiguration")
+            guard let self = self else { return }
+            // A different display may now be connected: invalidate the cached DDC serial.
+            self.ddcSerial = ""
+            self.refreshVolume()
+            self.runCheck(forceRecovery: true, reason: "display reconfiguration")
         }
         displayCheckWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
@@ -774,9 +798,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     // MARK: - Auto update check
     private func compareVersions(_ a: String, _ b: String) -> Int {
         let nums = { (s: String) -> [Int] in
-            s.trimmingCharacters(in: .whitespacesAndNewlines)
-             .replacingOccurrences(of: "v", with: "")
-             .split(separator: ".").map { Int($0) ?? 0 }
+            let core = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                       .replacingOccurrences(of: "v", with: "")
+                       .split(separator: "-").first ?? ""
+            return core.split(separator: ".").map { Int($0) ?? 0 }
         }
         let x = nums(a), y = nums(b)
         for i in 0..<max(x.count, y.count) {
@@ -999,7 +1024,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         m.addItem(updItem)
         m.addItem(NSMenuItem.separator())
 
-        m.addItem(menuItem(t("quit"), action: #selector(quitApp), key: "q"))
+        m.addItem(menuItem(t("quit"), action: #selector(quitApp), key: ""))
         statusMenu = m
         statusMenu.delegate = self
         // No statusItem.menu: left-click must stay inert; right-click opens via NSMenu.popUp.
@@ -1175,7 +1200,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 try xml.write(toFile: agentPath, atomically: true, encoding: .utf8)
                 let a = runLaunchctl(["bootstrap", "gui/\(getuid())", agentPath])
                 let b = a.contains("exit=0") ? "" : runLaunchctl(["load", "-w", agentPath])
-                awlog("launchAtLogin ON: bootstrap=\(a) load=\(b)")
+                if !a.contains("exit=0") && !b.contains("exit=0") {
+                    // Roll back the plist so the menu checkbox reflects reality.
+                    try? fm.removeItem(atPath: agentPath)
+                    awlog("launchAtLogin FAILED, rolled back: bootstrap=\(a) load=\(b)")
+                } else {
+                    awlog("launchAtLogin ON: bootstrap=\(a) load=\(b)")
+                }
             } catch {
                 awlog("launchAtLogin write error: \(error)")
             }
@@ -1287,9 +1318,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func scanCoreAudioLogs() {
+        guard !logScanInFlight else { return }
+        logScanInFlight = true
         let cursor = logScanCursor
+        let cycle = recoveryCycleID
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
+            func finish(_ output: String?) {
+                DispatchQueue.main.async {
+                    self.logScanInFlight = false
+                    // Discard stale results from before a recovery cycle reset the cursor.
+                    guard self.recoveryCycleID == cycle,
+                          let out = output, !out.isEmpty else { return }
+                    let tsFmt = DateFormatter()
+                    tsFmt.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSSSS"
+                    var newest = cursor
+                    var found = false
+                    for line in out.split(separator: "\n") {
+                        guard line.count >= 26 else { continue }
+                        guard let ts = tsFmt.date(from: String(line.prefix(26))) else { continue }
+                        if ts > cursor {
+                            newest = max(newest, ts)
+                            found = true
+                        }
+                    }
+                    self.logScanCursor = max(self.logScanCursor, newest)
+                    if found {
+                        self.lastTimelineFailureAt = Date()
+                        awlog("coreaudiod timeline failure detected")
+                    }
+                }
+            }
             let startFmt = DateFormatter()
             startFmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
             let p = Process()
@@ -1301,30 +1360,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             ]
             let pipe = Pipe()
             p.standardOutput = pipe; p.standardError = pipe
-            do { try p.run() } catch { return }
+            do { try p.run() } catch { finish(nil); return }
             let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             p.waitUntilExit()
-            guard !out.isEmpty else { return }
-
-            let tsFmt = DateFormatter()
-            tsFmt.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSSSS"
-            var newest = cursor
-            var found = false
-            for line in out.split(separator: "\n") {
-                guard line.count >= 26 else { continue }
-                guard let ts = tsFmt.date(from: String(line.prefix(26))) else { continue }
-                if ts > cursor {
-                    newest = max(newest, ts)
-                    found = true
-                }
-            }
-            DispatchQueue.main.async {
-                self.logScanCursor = max(self.logScanCursor, newest)
-                if found {
-                    self.lastTimelineFailureAt = Date()
-                    awlog("coreaudiod timeline failure detected")
-                }
-            }
+            finish(out)
         }
     }
 
@@ -1339,13 +1378,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &id) == noErr, id != 0 else {
             return true
         }
-        var running: UInt32 = 0
+        var flag: UInt32 = 0
+        address.mSelector = kAudioDevicePropertyDeviceIsAlive
+        size = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectGetPropertyData(id, &address, 0, nil, &size, &flag) == noErr && flag == 0 {
+            return false
+        }
         address.mSelector = kAudioDevicePropertyDeviceIsRunning
         size = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &running) == noErr else {
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &flag) == noErr else {
             return true   // property unsupported: fail open
         }
-        return running != 0
+        return flag != 0
     }
 
     // AudioUnit start + device-is-running + recent coreaudiod timeline failure.
@@ -1419,8 +1463,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
 
         awlog("scheduled recheck in \(Int(recheckDelay))s")
+        let cycle = recoveryCycleID
         DispatchQueue.main.asyncAfter(deadline: .now() + recheckDelay) { [weak self] in
             guard let self = self else { return }
+            guard self.recoveryCycleID == cycle else { return }  // superseded by a newer event
+            guard self.autoFix else {
+                self.fixing = false
+                self.refreshUI()
+                return
+            }
             let still = !self.probeAudio()
             awlog("recheck: stillStuck=\(still)")
             if still {
@@ -1531,6 +1582,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             DispatchQueue.main.async {
                 self.ddcSerial = found
                 self.ddcDetecting = false
+                if found.isEmpty {
+                    self.ddcAvailable = false
+                    self.volumeView?.setVolume(self.ddcVolume, available: false)
+                    self.refreshUI()
+                }
                 onDone()
             }
         }
@@ -1588,9 +1644,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     // fresh retry budget. Otherwise recoveryRetries stays at 2 after the first
     // failed event and all later events silently lose their retries.
     private func beginRecoveryCycle() {
+        recoveryCycleID += 1
         recoveryRetryWorkItem?.cancel()
         recoveryRetryWorkItem = nil
         recoveryRetries = 0
+        // Only count coreaudiod failures logged after this recovery starts; delayed
+        // pre-fix log lines must not make a successful fix look like a failure.
+        logScanCursor = Date()
+        lastTimelineFailureAt = Date.distantPast
     }
 
     private func retimeDisplay(reason: String) {
@@ -1625,8 +1686,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                     self.suppressUntil = Date()
                     awlog("schedule recovery retry \(self.recoveryRetries) in 5s")
                     let owner = self
+                    let cycle = self.recoveryCycleID
                     let retry = DispatchWorkItem { [weak owner] in
-                        guard let owner = owner, owner.autoFix, !owner.fixing else { return }
+                        guard let owner = owner, owner.recoveryCycleID == cycle,
+                              owner.autoFix, !owner.fixing else { return }
                         owner.fixing = true
                         owner.retimeDisplay(reason: "retry \(owner.recoveryRetries)")
                     }
