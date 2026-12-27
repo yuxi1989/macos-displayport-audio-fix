@@ -17,13 +17,10 @@ private enum L10n {
             "stuck": "Status: audio stuck", "healthy": "Status: healthy",
             "last": "Last check:", "fixes": "Fixes:",
             "tipStuck": "Audio stuck — click to retrain display", "tipHealthy": "Audio healthy",
-            "notify": "Fix notifications", "export": "Export diagnostics…",
+            "notify": "Fix notifications", "notifyNeedsAuth": "needs permission", "export": "Export diagnostics…",
             "update": "Check for updates", "updateAvail": "Update available",
             "fixOK": "Audio is back! (゜-゜)つロ", "fixOKBody": "Display audio is restored. Cheers~ 🍻",
-            "fixFail": "Audio ran away (´･ω･`)", "fixFailBody": "Check the cable, then poke me again~",
-            "notifyAuthTitle": "Notifications need permission",
-            "notifyAuthBody": "AudioFix couldn't get notification permission. Enable it in System Settings → Notifications. The built-in result popup works without it.",
-            "notifyOpenSettings": "Open Settings", "notifyDismiss": "OK",
+            "fixFail": "Audio recovery failed", "fixFailBody": "Retries exhausted. Check the cable or use \"Fix audio now…\" in the menu bar.",
         ],
         "zh": [
             "fix": "立即修复音频…", "off": "关闭显示器",
@@ -32,13 +29,10 @@ private enum L10n {
             "stuck": "状态：音频卡死", "healthy": "状态：正常",
             "last": "上次检查：", "fixes": "修复次数：",
             "tipStuck": "音频卡死 — 点击重训显示器", "tipHealthy": "音频正常",
-            "notify": "修复结果通知", "export": "导出诊断报告…",
+            "notify": "修复结果通知", "notifyNeedsAuth": "需授权", "export": "导出诊断报告…",
             "update": "检查更新", "updateAvail": "发现新版本",
             "fixOK": "音频回来啦！(゜-゜)つロ", "fixOKBody": "显示器音频已恢复，干杯~ 🍻",
-            "fixFail": "音频离家出走了 (´･ω･`)", "fixFailBody": "快检查线缆，再戳我一下就好啦～",
-            "notifyAuthTitle": "通知需要授权",
-            "notifyAuthBody": "AudioFix 未获得系统通知权限。可在「系统设置 → 通知」中开启；未授权时内置结果弹窗仍会显示。",
-            "notifyOpenSettings": "打开设置", "notifyDismiss": "知道了",
+            "fixFail": "自动修复失败", "fixFailBody": "已重试仍无音频，请检查线缆或点击菜单栏「立即修复音频…」",
         ],
     ]
 }
@@ -556,6 +550,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private let suppressInterval: TimeInterval = 20 // cooldown after a fix, prevents repeat triggers
     private var autoFix = true
     private var preventSleep = false         // display sleep stays enabled by default; auto-fix covers audio loss
+    private func loadBoolPreference(_ key: String, default defaultValue: Bool) -> Bool {
+        prefs.object(forKey: key) == nil ? defaultValue : prefs.bool(forKey: key)
+    }
     private var sleepAssertion: IOPMAssertionID = 0
     private var isStuck = false
     private var lastCheck = "--"
@@ -578,7 +575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     // Fix-result notifications (opt-in via menu)
     private var notifyEnabled: Bool {
-        get { prefs.object(forKey: "notify") == nil ? true : prefs.bool(forKey: "notify") }
+        get { loadBoolPreference("notify", default: true) }
         set { prefs.set(newValue, forKey: "notify") }
     }
     private var notificationAuthorized = false
@@ -606,6 +603,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func applicationDidFinishLaunching(_ notification: Notification) {
         iconStyle = prefs.integer(forKey: "iconStyle")
         if iconStyle < 0 || iconStyle >= iconStyles.count { iconStyle = 0 }
+        autoFix = loadBoolPreference("autoFix", default: true)
+        preventSleep = loadBoolPreference("preventSleep", default: false)
         awlog("app started, displayID=\(displayID), preventSleep=\(preventSleep), poll=\(Int(pollInterval))s")
         NSApp.setActivationPolicy(.accessory)
         if preventSleep { startPreventSleep() }
@@ -805,16 +804,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     // MARK: - Fix-result notifications
-    // The built-in banner is the primary, permission-free path. A system
-    // notification is added only if permission was already granted in System
-    // Settings — never prompt for it (macOS's dialog is intrusive and ugly).
+    // Opt-in from the menu. Never prompt on launch; ask only when the user
+    // explicitly enables notifications, and keep the menu state truthful.
     private func refreshNotificationAuthorization() {
         UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
-            self?.notificationAuthorized = (settings.authorizationStatus == .authorized)
+            let ok = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            DispatchQueue.main.async {
+                self?.notificationAuthorized = ok
+                self?.refreshUI()
+            }
         }
     }
 
-    private func sendNotification(title: String, body: String, success: Bool) {
+    private func sendNotification(title: String, body: String) {
         guard notifyEnabled else { return }
         guard notificationAuthorized else {
             awlog("notification skipped — system permission not granted")
@@ -838,13 +840,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     @objc private func toggleNotify() {
+        // Default-on but not yet authorized: first click grants permission instead of turning it off.
+        if notifyEnabled && !notificationAuthorized {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
+                awlog("notification authorization granted=\(granted)")
+                DispatchQueue.main.async {
+                    self?.notificationAuthorized = granted
+                    self?.refreshUI()
+                }
+            }
+            return
+        }
         notifyEnabled.toggle()
         if notifyEnabled {
-            // New bundle id (or first run) needs a one-time system prompt.
-            // Only ask when the user explicitly enables the menu item.
-            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
                 awlog("notification authorization granted=\(granted)")
-                self.notificationAuthorized = granted
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.notificationAuthorized = granted
+                    if !granted { self.notifyEnabled = false }
+                    self.refreshUI()
+                }
             }
         } else {
             refreshNotificationAuthorization()
@@ -1064,6 +1080,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         statusMenu.item(withTag: 5)?.state = preventSleep ? .on : .off
         statusMenu.item(withTag: 6)?.state = isLaunchAtLogin() ? .on : .off
         statusMenu.item(withTag: 12)?.state = notifyEnabled ? .on : .off
+        statusMenu.item(withTag: 12)?.attributedTitle = styledTitle(
+            notifyEnabled && !notificationAuthorized
+                ? "\(t("notify")) (\(t("notifyNeedsAuth")))"
+                : t("notify"))
         (statusMenu.item(withTag: 7)?.view as? IconPickerView)?.setSelected(iconStyle)
         statusMenu.item(withTag: 10)?.attributedTitle =
             styledTitle(eggActive ? "bilibili (゜-゜)つロ 干杯~" : "\(t("version")) \(appVersion)")
@@ -1246,7 +1266,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                                              componentFlags: 0, componentFlagsMask: 0)
         guard let comp = AudioComponentFindNext(nil, &desc) else { return false }
         guard AudioComponentInstanceNew(comp, &au) == noErr, let unit = au else { return false }
-        guard AudioUnitInitialize(unit) == noErr else { return false }
+        guard AudioUnitInitialize(unit) == noErr else {
+            AudioComponentInstanceDispose(unit)
+            return false
+        }
 
         let render: AURenderCallback = { _, _, _, _, _, ioData in
             guard let ioData = ioData else { return noErr }
@@ -1300,6 +1323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         refreshUI()
 
         guard shouldRecover && autoFix && !fixing else { return }
+        beginRecoveryCycle()
         fixing = true
 
         if forceRecovery {
@@ -1345,6 +1369,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
     @objc private func togglePreventSleep() {
         preventSleep.toggle()
+        prefs.set(preventSleep, forKey: "preventSleep")
         if preventSleep { startPreventSleep() } else { stopPreventSleep() }
         refreshUI()
     }
@@ -1430,7 +1455,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func applyVolumeResult(_ r: (Int32, String), op: String) {
-        let v = Int(r.1.trimmingCharacters(in: CharacterSet.decimalDigits.inverted))
+        // m1ddc may print extra text (e.g. display index); take the last numeric token
+        // from the last non-empty line instead of stripping all non-digits globally.
+        let v = r.1.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .last(where: { !$0.isEmpty })
+            .flatMap { line in
+                line.split(whereSeparator: { !$0.isNumber }).last.flatMap { Int($0) }
+            }
         let ok = r.0 == 0 && v != nil
         awlog("ddc volume \(op): exit=\(r.0) out=\(r.1)")
         DispatchQueue.main.async {
@@ -1468,6 +1500,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
         volumeSetWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+    }
+
+    // Each new recovery event (wake, hot-plug, manual fix, periodic check) gets a
+    // fresh retry budget. Otherwise recoveryRetries stays at 2 after the first
+    // failed event and all later events silently lose their retries.
+    private func beginRecoveryCycle() {
+        recoveryRetryWorkItem?.cancel()
+        recoveryRetryWorkItem = nil
+        recoveryRetries = 0
     }
 
     private func retimeDisplay(reason: String) {
@@ -1514,9 +1555,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                     self.fixing = false
                     self.suppressUntil = Date().addingTimeInterval(self.suppressInterval)
                     if self.isStuck {
-                        self.sendNotification(title: self.t("fixFail"), body: self.t("fixFailBody"), success: false)
+                        self.sendNotification(title: self.t("fixFail"), body: self.t("fixFailBody"))
                     } else {
-                        self.sendNotification(title: self.t("fixOK"), body: self.t("fixOKBody"), success: true)
+                        self.sendNotification(title: self.t("fixOK"), body: self.t("fixOKBody"))
                     }
                 }
                 self.refreshUI()
@@ -1526,8 +1567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     @objc private func fixManual() {
         guard !fixing else { return }
-        recoveryRetries = 0
-        recoveryRetryWorkItem?.cancel()
+        beginRecoveryCycle()
         fixing = true
         retimeDisplay(reason: "manual fix")
     }
@@ -1549,7 +1589,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             awlog("pmset displaysleepnow exit=\(p.terminationStatus)")
         }
     }
-    @objc private func toggleAuto() { autoFix.toggle(); refreshUI() }
+    @objc private func toggleAuto() {
+        autoFix.toggle()
+        prefs.set(autoFix, forKey: "autoFix")
+        refreshUI()
+    }
     @objc private func quitApp() { stopPreventSleep(); NSApp.terminate(nil) }
 
     // Self-test: verify that a CLI child process forked from this process / in-process CG

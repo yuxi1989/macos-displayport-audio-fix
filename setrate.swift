@@ -42,9 +42,17 @@ func setRate(_ d: AudioDeviceID, _ rate: Float64) -> OSStatus {
 }
 
 let dev = defaultOutput()
+guard dev != 0 else {
+    print("no default output device")
+    exit(1)
+}
 let name = deviceName(dev)
 let orig = getRate(dev)
 print("device=\(name) rate=\(orig)")
+guard orig > 0 else {
+    print("cannot read nominal sample rate")
+    exit(1)
+}
 
 // 目标：如果当前是 48k 就切 44.1k，否则切 48k（反之亦然）
 let other: Float64 = abs(orig - 48000) < 100 ? 44100 : 48000

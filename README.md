@@ -64,7 +64,7 @@ Typical recovery time after waking: **under 40 seconds**, no manual intervention
   on wake, auto fix restores DP audio automatically
 - 🌐 **Bilingual menu** — switch English / 中文 from the menu; preference persists
 - 🏷️ **Version display** — current version shown at the bottom of the menu; click it to open the GitHub project
-- 🔔 **Fix notifications** — optional macOS notification on every completed recovery (success or failure); grant permission once in System Settings → Notifications; toggle from the menu
+- 🔔 **Fix notifications** — optional macOS notification on every completed recovery (success or failure); permission is requested only when you first click the menu item, never on launch; toggle from the menu
 - 📤 **Diagnostics export** — one menu click saves a report (system version, display modes, audio devices, last 200 log lines) to the Desktop
 - ⬆️ **Auto update check** — silently checks GitHub Releases on launch and every 6 h; a menu item appears when a newer version is available
 - 🖱️ **Right-click menu bar icon** to open the menu; left-click does nothing; double-click triggers a small Bilibili easter egg; triple-click fires a random fullscreen easter egg (10 effects, click-through overlay, auto-dismiss)
