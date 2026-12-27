@@ -15,12 +15,16 @@ private enum L10n {
             "auto": "Auto fix", "sleep": "Prevent display sleep", "login": "Launch at login",
             "quit": "Quit", "lang": "Language", "version": "Version",
             "stuck": "Status: audio stuck", "healthy": "Status: healthy",
+            "otherOutput": "Status: no display audio selected", "repairFailed": "Status: recovery failed",
+            "rollbackFailed": "Status: original setting not restored",
+            "rollbackBody": "Could not restore the original audio rate or display mode. Check the system settings before trying again.",
+            "otherOutputBody": "Select a DisplayPort / HDMI display as the default sound output first.",
             "last": "Last check:", "fixes": "Fixes:",
             "tipStuck": "Audio stuck — click to retrain display", "tipHealthy": "Audio healthy",
             "notify": "Fix notifications", "notifyNeedsAuth": "needs permission", "export": "Export diagnostics…",
             "update": "Check for updates", "updateAvail": "Update available",
             "fixOK": "Audio is back! (゜-゜)つロ", "fixOKBody": "Display audio is restored. Cheers~ 🍻",
-            "fixFail": "Audio recovery failed", "fixFailBody": "Retries exhausted. Check the cable or use \"Fix audio now…\" in the menu bar.",
+            "fixFail": "Audio recovery failed", "fixFailBody": "Recovery could not be verified. Check the cable or use \"Fix audio now…\" in the menu bar.",
             "exportFail": "Diagnostics export failed", "exportFailBody": "Could not write the report to the Desktop. Check file permissions.",
         ],
         "zh": [
@@ -28,12 +32,16 @@ private enum L10n {
             "auto": "自动修复", "sleep": "防止显示器休眠", "login": "开机自启",
             "quit": "退出", "lang": "语言", "version": "版本",
             "stuck": "状态：音频卡死", "healthy": "状态：正常",
+            "otherOutput": "状态：未选择显示器音频", "repairFailed": "状态：修复失败",
+            "rollbackFailed": "状态：原始设置未恢复",
+            "rollbackBody": "无法还原原采样率或显示模式。再次修复前请检查系统设置。",
+            "otherOutputBody": "请先将 DP / HDMI 显示器设为默认声音输出设备。",
             "last": "上次检查：", "fixes": "修复次数：",
             "tipStuck": "音频卡死 — 点击重训显示器", "tipHealthy": "音频正常",
             "notify": "修复结果通知", "notifyNeedsAuth": "需授权", "export": "导出诊断报告…",
             "update": "检查更新", "updateAvail": "发现新版本",
             "fixOK": "音频回来啦！(゜-゜)つロ", "fixOKBody": "显示器音频已恢复，干杯~ 🍻",
-            "fixFail": "自动修复失败", "fixFailBody": "已重试仍无音频，请检查线缆或点击菜单栏「立即修复音频…」",
+            "fixFail": "音频修复失败", "fixFailBody": "无法确认修复成功，请检查线缆或点击菜单栏「立即修复音频…」",
             "exportFail": "诊断报告导出失败", "exportFailBody": "无法写入桌面，请检查文件权限。",
         ],
     ]
@@ -571,22 +579,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     ]
     private var iconStyle = 0
 
-    // Target display = widest active EXTERNAL display by logical resolution.
-    // Prefer external over built-in: on MacBook Pro the built-in 3456x2234 panel is wider
-    // than a 2560x1440 external DP display, so max-width alone would cycle the wrong screen.
-    // Do NOT use CGMainDisplayID(): from a CLI child process it can point at another display.
-    private var displayID: CGDirectDisplayID {
-        var cnt: UInt32 = 0
-        CGGetOnlineDisplayList(0, nil, &cnt)
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(cnt))
-        CGGetOnlineDisplayList(cnt, &ids, &cnt)
-        let active = ids.filter { CGDisplayIsActive($0) != 0 }
-        let online = active.isEmpty ? ids : active
-        let external = online.filter { CGDisplayIsBuiltin($0) == 0 }
-        let pool = external.isEmpty ? online : external
-        return pool.max(by: {
-            (CGDisplayCopyDisplayMode($0)?.width ?? 0) < (CGDisplayCopyDisplayMode($1)?.width ?? 0)
-        }) ?? CGMainDisplayID()
+    // There is no reliable audio UID -> CG display mapping for every monitor.
+    // A mode-cycle fallback is safe only with one unambiguous external display.
+    private func externalDisplayIDs() -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).filter { $0 != 0 && CGDisplayIsBuiltin($0) == 0 }
+    }
+
+    private var displayID: CGDirectDisplayID? {
+        let ids = externalDisplayIDs()
+        return ids.count == 1 ? ids.first : nil
     }
 
     private var statusItem: NSStatusItem!
@@ -607,6 +612,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var fixCount = 0
 
     private var fixing = false
+    // Keep a running (possibly cancelled) worker reserved until its helper has
+    // completed rollback. A later click cannot race that helper.
+    private var repairWorkerBusy = false
+    private var terminating = false
     private var manualFixInFlight = false
     private var suppressUntil = Date()
     private var wakeCheckPending = false
@@ -614,7 +623,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var displayCheckWorkItem: DispatchWorkItem?
     private var recoveryRetryWorkItem: DispatchWorkItem?
     private var recoveryRetries = 0
-    private var recoveryCycleID = 0
+    private let recoveryEpoch = OperationEpoch()
+    private let recoveryQueue = DispatchQueue(label: "SleepAudioFix.recovery", qos: .userInitiated)
+    private var recoveryCycleID: Int { recoveryEpoch.current }
+    private var recoveryTargetUID: String?
+    private var outputObserver: AudioObjectPropertyListenerBlock?
+    private var repairIssue: RepairOutcome?
+    private var eligibleOutput = false
     private var knownGoodOutputUID = ""
     private var knownGoodOutputName = ""
 
@@ -633,7 +648,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     // coreaudiod timeline failures are the real symptom of the macOS 27 DCP bug;
     // monitor them as a second signal alongside the AudioUnit probe.
-    private var lastTimelineFailureAt = Date.distantPast
+    private var timelineSignal = TimelineSignal()
+    private var logOutputUID: String?
+    private var ignoreTimelineFailuresFrom = Date.distantPast
     private var ignoreTimelineFailuresUntil = Date.distantPast
     private var logScanCursor = Date()
     private var logMonitorTimer: Timer?
@@ -648,10 +665,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let outputChannels: UInt32
     }
 
-    // DDC volume: auto-detect the first external display with a non-empty AN Serial (DDC-capable)
-    private var ddcSerial = ""
+    // DDC volume: one unambiguous external DDC-capable display (ID + EDID serial).
+    private var ddcTarget: DDCDisplay?
     private var ddcDetecting = false
-    private var ddcDetectGeneration = 0
+    private let ddcEpoch = OperationEpoch()
+    private let ddcQueue = DispatchQueue(label: "SleepAudioFix.ddc", qos: .userInitiated)
+    private var ddcSequence = 0
+    private var volumeSetPending = false
+    private let ddcWriteEpoch = OperationEpoch()
     private var ddcVolume: Int = 0
     private var ddcAvailable = false
     private weak var volumeView: VolumeView?
@@ -680,12 +701,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         if iconStyle < 0 || iconStyle >= iconStyles.count { iconStyle = 0 }
         autoFix = loadBoolPreference("autoFix", default: true)
         preventSleep = loadBoolPreference("preventSleep", default: false)
+        if prefs.bool(forKey: "rollbackInterlock") { repairIssue = .rollbackFailed }
         launchAtLoginOn = isLaunchAtLogin()
-        awlog("app started, displayID=\(displayID), preventSleep=\(preventSleep), poll=\(Int(pollInterval))s, launchAtLogin=\(launchAtLoginOn)")
+        awlog("app started, displayID=\(String(describing: displayID)), preventSleep=\(preventSleep), poll=\(Int(pollInterval))s, launchAtLogin=\(launchAtLoginOn)")
         NSApp.setActivationPolicy(.accessory)
         if preventSleep { startPreventSleep() }
         registerWakeObserver()
         registerDisplayObserver()
+        registerAudioOutputObserver()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         installStatusItemClickHandling()
         buildMenu()
@@ -719,7 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func onWake() {
-        guard !wakeCheckPending else { return }
+        guard !terminating, !wakeCheckPending else { return }
         wakeCheckPending = true
         suppressUntil = Date()   // a new sleep cycle is an independent event; bypass the previous cooldown
         awlog("wake event → check in 2s")
@@ -739,22 +762,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func onDisplayReconfiguration() {
+        guard !terminating else { return }
         ddcResetWorkItem?.cancel()
         displayCheckWorkItem?.cancel()
+        // Invalidate at notification time, not three seconds later: queued requests
+        // and their responses must not target a replaced monitor.
+        ddcWriteEpoch.advance()
+        ddcEpoch.advance()
+        ddcSequence += 1
+        volumeSetWork?.cancel()
+        volumeSetPending = false
+        ddcDetecting = false
+        ddcTarget = nil
+        ddcAvailable = false
+        volumeView?.setVolume(ddcVolume, available: false)
+        refreshUI()
         awlog("display reconfiguration → check in 3s")
-        // DDC cache invalidation must run regardless of the auto-fix toggle:
-        // turning auto-fix off must not leave the volume slider bound to an old display.
         let ddcWork = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            // Invalidate any in-flight detection so it cannot write back a stale serial.
-            self.ddcDetectGeneration += 1
-            self.ddcDetecting = false
-            self.ddcSerial = ""
-            self.refreshVolume()
+            self?.ddcResetWorkItem = nil
+            self?.refreshVolume()
         }
         ddcResetWorkItem = ddcWork
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: ddcWork)
 
+        // Our own display mode cycle also generates screen notifications.
+        // Don't enqueue a second recovery while a repair is running or cooling down.
+        guard !fixing, !repairWorkerBusy, Date() >= suppressUntil else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, self.autoFix else { return }
             self.runCheck(forceRecovery: true, reason: "display reconfiguration")
@@ -983,8 +1016,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         lines.append("macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
         lines.append("Auto fix: \(autoFix), fixes so far: \(fixCount), stuck now: \(isStuck)")
         lines.append("Known-good output: \(knownGoodOutputName) uid=\(knownGoodOutputUID)")
-        lines.append("Target display ID: \(displayID)")
-        lines.append("Last coreaudiod timeline failure: \(lastTimelineFailureAt)")
+        lines.append("Target display ID: \(String(describing: displayID))")
+        lines.append("Pending coreaudiod timeline failure: \(String(describing: timelineSignal.detectedAt))")
         lines.append("")
         lines.append("--- Displays ---")
         var cnt: UInt32 = 0
@@ -1160,7 +1193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let e = emojiImage(eggIcons[eggPhase], size: 20, point: 16)
             return withVolumeBadge(e, volume: ddcVolume, available: ddcAvailable)
         }
-        if isStuck {
+        if isStuck || repairIssue != nil {
             let i = NSImage(systemSymbolName: "speaker.slash.fill", accessibilityDescription: nil)
             i?.isTemplate = true
             return i
@@ -1181,7 +1214,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func refreshUI() {
-        statusMenu.item(withTag: 1)?.attributedTitle = styledTitle(isStuck ? t("stuck") : t("healthy"))
+        let statusKey = repairIssue == .rollbackFailed ? "rollbackFailed" :
+            (!eligibleOutput ? "otherOutput" :
+                (repairIssue == .failed ? "repairFailed" : (isStuck ? "stuck" : "healthy")))
+        statusMenu.item(withTag: 1)?.attributedTitle = styledTitle(t(statusKey))
         statusMenu.item(withTag: 2)?.attributedTitle = styledTitle("\(t("last")) \(lastCheck)")
         statusMenu.item(withTag: 3)?.attributedTitle = styledTitle("\(t("fixes")) \(fixCount)")
         statusMenu.item(withTag: 4)?.state = autoFix ? .on : .off
@@ -1205,7 +1241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
         guard let button = statusItem.button else { return }
         button.image = statusImage()
-        button.toolTip = eggActive ? "bilibili (゜-゜)つロ 干杯~" : (isStuck ? t("tipStuck") : t("tipHealthy"))
+        button.toolTip = eggActive ? "bilibili (゜-゜)つロ 干杯~" : t(statusKey)
     }
 
     @objc private func toggleLanguage() {
@@ -1321,7 +1357,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
         address.mSelector = kAudioDevicePropertyStreamConfiguration
         address.mScope = kAudioObjectPropertyScopeOutput
-        guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr else { return nil }
+        guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioBufferList>.size) else { return nil }
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
         defer { buffer.deallocate() }
         let bufferList = buffer.assumingMemoryBound(to: AudioBufferList.self)
@@ -1334,12 +1371,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                                    transport: transport, outputChannels: channels)
     }
 
-    private func rememberHealthyOutput() {
+    private func selectedDisplayOutput() -> AudioOutputSnapshot? {
         guard let output = defaultOutputSnapshot(), !output.uid.isEmpty,
+              output.outputChannels > 0,
               output.transport == kAudioDeviceTransportTypeDisplayPort
-                || output.transport == kAudioDeviceTransportTypeHDMI
-                || output.transport == kAudioDeviceTransportTypeThunderbolt,
-              output.outputChannels > 0 else { return }
+                || output.transport == kAudioDeviceTransportTypeHDMI else { return nil }
+        return output
+    }
+
+    private func displayAudioEndpointCount() -> Int {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return 0 }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return 0 }
+        return ids.filter { id in
+            var transport: UInt32 = 0
+            var transportSize = UInt32(MemoryLayout<UInt32>.size)
+            address.mSelector = kAudioDevicePropertyTransportType
+            return AudioObjectGetPropertyData(id, &address, 0, nil, &transportSize, &transport) == noErr &&
+                (transport == kAudioDeviceTransportTypeDisplayPort || transport == kAudioDeviceTransportTypeHDMI)
+        }.count
+    }
+
+    private func rememberHealthyOutput() {
+        guard let output = selectedDisplayOutput() else { return }
         if knownGoodOutputUID != output.uid {
             knownGoodOutputUID = output.uid
             knownGoodOutputName = output.name
@@ -1347,38 +1405,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
 
-    // If hot-plug moved the default endpoint away from the last known display-audio device,
-    // switch back before retraining. Device IDs can change across hot-plug, so match by UID.
-    private func restoreKnownGoodOutputIfNeeded() {
-        guard !knownGoodOutputUID.isEmpty else { return }
-        if defaultOutputSnapshot()?.uid == knownGoodOutputUID { return }
-
-        let system = AudioObjectID(kAudioObjectSystemObject)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        var size = UInt32(0)
-        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return }
-        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return }
-
-        for id in ids {
-            var uid: Unmanaged<CFString>?
-            address.mSelector = kAudioDevicePropertyDeviceUID
-            var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-            guard AudioObjectGetPropertyData(id, &address, 0, nil, &uidSize, &uid) == noErr,
-                  uid?.takeRetainedValue() as String? == knownGoodOutputUID else { continue }
-
-            address.mSelector = kAudioHardwarePropertyDefaultOutputDevice
-            var value = id
-            let result = AudioObjectSetPropertyData(system, &address, 0, nil,
-                                                    UInt32(MemoryLayout<AudioDeviceID>.size), &value)
-            awlog("restore output: \(knownGoodOutputName) result=\(result)")
-            return
-        }
-        awlog("restore output: \(knownGoodOutputName) not currently connected")
+    private var defaultOutputAddress: AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     }
+
+    private func registerAudioOutputObserver() {
+        var address = defaultOutputAddress
+        let observer: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.onAudioOutputChanged()
+        }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address,
+                                               DispatchQueue.main, observer) == noErr {
+            outputObserver = observer
+        }
+    }
+
+    private func onAudioOutputChanged() {
+        guard !terminating else { return }
+        let uid = selectedDisplayOutput()?.uid
+        logOutputUID = uid
+        logScanCursor = Date()
+        timelineSignal.clear()
+        eligibleOutput = uid != nil
+        if let target = recoveryTargetUID, target != uid {
+            recoveryEpoch.advance()
+            recoveryRetryWorkItem?.cancel()
+            recoveryRetryWorkItem = nil
+            finishCancelledCycle()
+            awlog("repair cancelled — default output changed")
+        }
+        if !eligibleOutput { isStuck = false }
+        if repairIssue == .failed { repairIssue = nil }
+        refreshUI()
+        // The new output may be settling. Never forcibly restore the previous UID.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.check() }
+    }
+
+    // Never set the system default output: a Bluetooth/USB/internal selection may
+    // be deliberate. Capture the selected display UID for every repair cycle.
 
     // MARK: - coreaudiod timeline failure monitor
     private func startCoreAudioLogMonitor() {
@@ -1386,7 +1451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         logMonitorTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             self?.scanCoreAudioLogs()
         }
-        DispatchQueue.global(qos: .utility).async { [weak self] in self?.scanCoreAudioLogs() }
+        scanCoreAudioLogs()
     }
 
     private func stopCoreAudioLogMonitor() {
@@ -1395,43 +1460,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func scanCoreAudioLogs() {
-        guard !logScanInFlight else { return }
+        guard !terminating else { return }
+        // This entry point and all cursor mutations are main-queue only.
+        let selected = selectedDisplayOutput()
+        let uid = selected?.uid
+        if uid != logOutputUID {
+            logOutputUID = uid
+            logScanCursor = Date()
+            timelineSignal.clear()
+        }
+        guard let uid = uid, let selected = selected, !logScanInFlight else { return }
+        let uniqueEndpoint = displayAudioEndpointCount() == 1
         logScanInFlight = true
         let cursor = logScanCursor
         let cycle = recoveryCycleID
-        let end = Date()
-        // Cap lookback so a prolonged log failure cannot make one scan replay hours of logs.
-        let start = max(cursor, end.addingTimeInterval(-600)).addingTimeInterval(-1)
+        // log show accepts second precision. Advance only to the queried boundary.
+        let end = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        let start = max(cursor, end.addingTimeInterval(-60)).addingTimeInterval(-1)
+        let repairFrom = ignoreTimelineFailuresFrom
+        let repairUntil = ignoreTimelineFailuresUntil
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
             func finish(_ output: String?, ok: Bool) {
                 DispatchQueue.main.async {
                     self.logScanInFlight = false
-                    // Discard stale results from before a recovery cycle reset the cursor.
-                    guard self.recoveryCycleID == cycle, ok else { return }
-                    // Advance even on zero matches; otherwise every 10s would rescan
-                    // from app startup and grow without bound.
+                    guard self.recoveryCycleID == cycle, self.logOutputUID == uid,
+                          self.selectedDisplayOutput()?.uid == uid, ok else { return }
+                    let effectiveCursor = max(self.logScanCursor, cursor)
                     self.logScanCursor = max(self.logScanCursor, end)
-                    let out = output ?? ""
-                    // --style compact emits millisecond precision: "2026-12-27 09:37:39.183 Df ..."
                     let tsFmt = fixedDateFormatter("yyyy-MM-dd HH:mm:ss.SSS")
-                    var found = false
-                    for line in out.split(separator: "\n") {
-                        guard line.count >= 23 else { continue }
-                        guard let ts = tsFmt.date(from: String(line.prefix(23))) else { continue }
-                        if ts > cursor { found = true; break }
+                    var failure: Date?
+                    for line in (output ?? "").split(separator: "\n") {
+                        guard line.count >= 23,
+                              let ts = tsFmt.date(from: String(line.prefix(23))),
+                              ts > effectiveCursor, ts <= end,
+                              ts >= end.addingTimeInterval(-60),
+                              matchesTimelineFault(String(line), uid: uid, name: selected.name, uniqueEndpoint: uniqueEndpoint),
+                              !(ts >= repairFrom && ts <= repairUntil),
+                              !(ts >= self.ignoreTimelineFailuresFrom && ts <= self.ignoreTimelineFailuresUntil)
+                        else { continue }
+                        failure = max(failure ?? ts, ts)
                     }
-                    if found {
-                        if Date() < self.ignoreTimelineFailuresUntil {
-                            awlog("coreaudiod timeline failure ignored (transient during repair)")
-                        } else {
-                            self.lastTimelineFailureAt = Date()
-                            awlog("coreaudiod timeline failure detected")
-                        }
+                    if let failure = failure {
+                        self.timelineSignal.record(uid: uid, at: failure)
+                        awlog("coreaudiod timeline failure detected for selected display output")
+                        // Consume now, not at a later 30-second poll. If repairing or
+                        // cooling down, the pending signal survives until next check.
+                        self.runCheck(forceRecovery: false, reason: "coreaudiod timeline failure")
                     }
                     self.logScanSuccessCount += 1
                     if self.logScanSuccessCount == 1 || self.logScanSuccessCount % 6 == 0 {
-                        awlog("coreaudiod log scan ok: matches=\(found) count=\(self.logScanSuccessCount)")
+                        awlog("coreaudiod log scan ok: matches=\(failure != nil) count=\(self.logScanSuccessCount)")
                     }
                 }
             }
@@ -1441,21 +1520,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             p.arguments = [
                 "show", "--start", fmt.string(from: start), "--end", fmt.string(from: end),
                 "--style", "compact",
-                "--predicate", "process == \"coreaudiod\" AND (eventMessage CONTAINS[c] \"1937010544\" OR eventMessage CONTAINS[c] \"could not establish a timeline\" OR eventMessage CONTAINS[c] \"stopIOEngineGated\")"
+                "--predicate", "process == \"coreaudiod\" AND (eventMessage CONTAINS[c] \"1937010544\" OR eventMessage CONTAINS[c] \"could not establish a timeline\")"
             ]
             let pipe = Pipe()
             p.standardOutput = pipe; p.standardError = pipe
             do { try p.run() } catch {
                 awlog("coreaudiod log scan spawn failed: \(error.localizedDescription)")
-                finish(nil, ok: false)
-                return
+                finish(nil, ok: false); return
             }
             let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
             p.waitUntilExit()
             if p.terminationStatus != 0 {
                 awlog("coreaudiod log scan exit=\(p.terminationStatus): \(out.prefix(200))")
-                finish(nil, ok: false)
-                return
+                finish(nil, ok: false); return
             }
             finish(out, ok: true)
         }
@@ -1520,8 +1597,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         if result == noErr { AudioOutputUnitStop(unit) }
         AudioUnitUninitialize(unit)
         AudioComponentInstanceDispose(unit)
-        let recentTimelineFailure = Date().timeIntervalSince(lastTimelineFailureAt) < 12
-        return result == noErr && running && !recentTimelineFailure
+        let pending = selectedDisplayOutput().map { timelineSignal.pending(for: $0.uid) } ?? false
+        return result == noErr && running && !pending
     }
 
     @objc private func check() {
@@ -1529,27 +1606,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func runCheck(forceRecovery: Bool, reason: String) {
-        let fmt = fixedDateFormatter("HH:mm:ss")
-        lastCheck = fmt.string(from: Date())
-
-        // A topology change is a new event, not part of the previous fix cooldown.
-        if forceRecovery { suppressUntil = Date() }
-        guard Date() >= suppressUntil else { return }
+        // Keep ownership across the delayed recheck and retry; periodic/wake events
+        // must not start a new cycle and reset the retry budget.
+        guard !terminating, !fixing, !repairWorkerBusy else { return }
+        lastCheck = fixedDateFormatter("HH:mm:ss").string(from: Date())
+        guard let output = selectedDisplayOutput() else {
+            eligibleOutput = false
+            isStuck = false
+            timelineSignal.clear()
+            refreshUI()
+            return
+        }
+        eligibleOutput = true
+        // A sleeping external display is not a fault. Wait for a real wake;
+        // the periodic probe must never defeat intentional display sleep.
+        guard externalDisplayIDs().contains(where: { CGDisplayIsActive($0) != 0 && CGDisplayIsAsleep($0) == 0 }),
+              Date() >= suppressUntil else { refreshUI(); return }
 
         let healthy = probeAudio()
         if healthy { rememberHealthyOutput() }
         isStuck = !healthy
-        let shouldRecover = forceRecovery || isStuck
-        awlog("check: reason=\(reason) healthy=\(healthy) force=\(forceRecovery) autoFix=\(autoFix) fixing=\(fixing)")
+        awlog("check: reason=\(reason) healthy=\(healthy) force=\(forceRecovery) autoFix=\(autoFix)")
         refreshUI()
-
-        guard shouldRecover && autoFix && !fixing else { return }
-        beginRecoveryCycle()
+        // A rollback failure is sticky: never take another temporary mode/rate as
+        // the new baseline automatically. Manual action can explicitly retry.
+        guard repairIssue != .rollbackFailed,
+              (forceRecovery || isStuck) && autoFix else { return }
+        beginRecoveryCycle(uid: output.uid)
         fixing = true
-
         if forceRecovery {
-            // Probe can falsely report healthy during a silent hot-plug failure, so retrain once
-            // after the topology settles even when the endpoint still starts normally.
             awlog("proactive recovery after display reconfiguration")
             retimeDisplay(reason: reason)
             return
@@ -1558,11 +1643,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         awlog("scheduled recheck in \(Int(recheckDelay))s")
         let cycle = recoveryCycleID
         DispatchQueue.main.asyncAfter(deadline: .now() + recheckDelay) { [weak self] in
-            guard let self = self else { return }
-            guard self.recoveryCycleID == cycle else { return }  // superseded by a newer event
-            guard self.autoFix else {
-                self.fixing = false
-                self.refreshUI()
+            guard let self = self, self.recoveryEpoch.isCurrent(cycle) else { return }
+            guard self.autoFix, self.selectedDisplayOutput()?.uid == output.uid else {
+                self.finishCancelledCycle()
                 return
             }
             let still = !self.probeAudio()
@@ -1571,7 +1654,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 self.retimeDisplay(reason: reason)
             } else {
                 self.fixing = false
-                if self.probeAudio() { self.rememberHealthyOutput() }
+                self.recoveryTargetUID = nil
+                self.isStuck = false
+                self.rememberHealthyOutput()
+                self.refreshUI()
                 awlog("recheck recovered, skip")
             }
         }
@@ -1600,32 +1686,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         refreshUI()
     }
 
-    // Declare user activity to wake the display. While asleep CGDisplayIsActive=false
-    // and every CG configuration call gets rejected.
-    private var userActivityAssertion: IOPMAssertionID = 0
-    private func wakeDisplay() {
-        if userActivityAssertion != 0 {
-            IOPMAssertionRelease(userActivityAssertion)
-            userActivityAssertion = 0
-        }
-        IOPMAssertionDeclareUserActivity("AudioFix: wake display for DP retrain" as CFString,
-                                         kIOPMUserActiveLocal, &userActivityAssertion)
-    }
-
-    // Poll until the target display is active, up to timeout seconds.
-    private func waitDisplayActive(_ timeout: TimeInterval) -> Bool {
-        let did = displayID
+    // User activity assertions belong to the serialized worker and are released
+    // after the fallback. Stale cycles cannot declare new activity.
+    private func waitDisplayActive(_ did: CGDirectDisplayID, cycle: Int, uid: String,
+                                   timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
+        var assertion: IOPMAssertionID = 0
+        defer { if assertion != 0 { IOPMAssertionRelease(assertion) } }
         while Date() < deadline {
+            guard recoveryEpoch.isCurrent(cycle), selectedDisplayOutput()?.uid == uid,
+                  displayID == did else { return false }
             if CGDisplayIsActive(did) != 0 { return true }
-            wakeDisplay()
+            if assertion == 0 {
+                _ = recoveryEpoch.admit(cycle) {
+                    IOPMAssertionDeclareUserActivity("AudioFix: wake display for DP retrain" as CFString,
+                                                     kIOPMUserActiveLocal, &assertion)
+                }
+            }
             Thread.sleep(forTimeInterval: 0.5)
         }
-        return CGDisplayIsActive(did) != 0
+        return recoveryEpoch.isCurrent(cycle) && selectedDisplayOutput()?.uid == uid &&
+               displayID == did && CGDisplayIsActive(did) != 0
     }
 
     // Run a CLI tool bundled in Resources, returns (exitCode, output)
-    private func runCLI(_ name: String, _ args: [String]) -> (Int32, String) {
+    private func runCLI(_ name: String, _ args: [String], epoch: OperationEpoch? = nil, token: Int = 0) -> (Int32, String) {
         let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
         let contents = URL(fileURLWithPath: exe).deletingLastPathComponent().deletingLastPathComponent()
         let cli = contents.appendingPathComponent("Resources").appendingPathComponent(name).path
@@ -1636,97 +1721,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
-        do { try p.run() } catch { return (-1, "spawn error: \(error)") }
-        p.waitUntilExit()
+        do {
+            if let epoch = epoch {
+                guard try epoch.admit(token, { try p.run() }) != nil else { return (-2, "cancelled") }
+            } else { try p.run() }
+        } catch { return (-1, "spawn error: \(error)") }
         let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return (p.terminationStatus, out.trimmingCharacters(in: .whitespacesAndNewlines))
+        p.waitUntilExit()
+        // A killed/crashed hardware helper might have changed a setting before
+        // its rollback. Treat an abnormal exit as an unverified rollback.
+        let status = (name == "setrate" || name == "displayretime") &&
+                     p.terminationReason != .exit ? Int32(2) : p.terminationStatus
+        return (status, out.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     // ---- DDC volume ----
-    private func ddcCall(_ args: [String]) -> (Int32, String) {
-        guard !ddcSerial.isEmpty else { return (1, "no ddc display") }
-        return runCLI("m1ddc", ["display", "serial=\(ddcSerial)"] + args)
-    }
-
-    // Detection: prefer the DDC-capable display whose Display ID matches the target
-    // displayID; fall back to the first non-(null) AN Serial on other displays.
     private func detectDDCSerial(onDone: @escaping () -> Void) {
-        if !ddcSerial.isEmpty || ddcDetecting { onDone(); return }
+        if ddcTarget != nil { onDone(); return }
+        guard !ddcDetecting else { return }
         ddcDetecting = true
-        let generation = ddcDetectGeneration
-        let targetID = self.displayID
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let generation = ddcEpoch.current
+        let ids = externalDisplayIDs()
+        ddcQueue.async { [weak self] in
             guard let self = self else { return }
-            var firstValid = ""
-            var matched = ""
-            var blockSerial = ""
-            var blockID: UInt32 = 0
-            func flushBlock() {
-                guard !blockSerial.isEmpty, blockSerial != "(null)" else { return }
-                if firstValid.isEmpty { firstValid = blockSerial }
-                if blockID == targetID { matched = blockSerial }
-            }
-            let r = self.runCLI("m1ddc", ["display", "list", "detailed"])
-            for line in r.1.split(separator: "\n") {
-                let s = String(line)
-                if s.hasPrefix("[") {
-                    flushBlock()
-                    blockSerial = ""
-                    blockID = 0
-                }
-                if let range = s.range(of: "AN Serial:") {
-                    blockSerial = s[range.upperBound...].trimmingCharacters(in: .whitespaces)
-                } else if let range = s.range(of: "Display ID:") {
-                    let v = s[range.upperBound...].trimmingCharacters(in: .whitespaces)
-                    blockID = UInt32(v) ?? 0
-                }
-            }
-            flushBlock()
-            let found = matched.isEmpty ? firstValid : matched
-            let via = found.isEmpty ? "none" : (matched.isEmpty ? "fallback" : "matched")
-            awlog("ddc detect serial: target=\(targetID) exit=\(r.0) via=\(via) found=\(found.isEmpty ? "none" : found)")
+            let r = self.runCLI("m1ddc", ["display", "list", "detailed"], epoch: self.ddcEpoch, token: generation)
+            let found = r.0 == 0 ? chooseDDCDisplay(r.1, externalIDs: ids) : nil
             DispatchQueue.main.async {
-                guard self.ddcDetectGeneration == generation else {
-                    awlog("ddc detect result discarded — display topology changed")
-                    onDone()
-                    return
-                }
-                self.ddcSerial = found
+                guard self.ddcEpoch.isCurrent(generation) else { return }
+                self.ddcTarget = found
                 self.ddcDetecting = false
-                if found.isEmpty {
+                if found == nil {
                     self.ddcAvailable = false
                     self.volumeView?.setVolume(self.ddcVolume, available: false)
                     self.refreshUI()
                 }
+                awlog("ddc detect: exit=\(r.0) display=\(String(describing: found?.id))")
                 onDone()
             }
         }
     }
 
-    private func applyVolumeResult(_ r: (Int32, String), op: String) {
-        // m1ddc may print extra text (e.g. display index); take the last numeric token
-        // from the last non-empty line instead of stripping all non-digits globally.
-        let v = r.1.split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .last(where: { !$0.isEmpty })
-            .flatMap { line in
-                line.split(whereSeparator: { !$0.isNumber }).last.flatMap { Int($0) }
-            }
-        let ok = r.0 == 0 && v != nil
-        awlog("ddc volume \(op): exit=\(r.0) out=\(r.1)")
-        DispatchQueue.main.async {
-            self.ddcAvailable = ok
-            if let v = v { self.ddcVolume = v }
-            self.volumeView?.setVolume(self.ddcVolume, available: ok)
-            self.refreshUI()   // update the status bar volume badge
-        }
+    private func applyVolumeResult(_ r: (Int32, String), generation: Int, sequence: Int, target: DDCDisplay) {
+        // All app state and response validation run on the main queue.
+        guard acceptsDDCResponse(requestGeneration: generation, currentGeneration: ddcEpoch.current,
+                                 requestSequence: sequence, currentSequence: ddcSequence,
+                                 requestTarget: target, currentTarget: ddcTarget) else { return }
+        let value = r.0 == 0 ? parsedDDCVolume(r.1) : nil
+        ddcAvailable = value != nil
+        if let value = value { ddcVolume = value }
+        else { ddcTarget = nil }
+        volumeView?.setVolume(ddcVolume, available: ddcAvailable)
+        refreshUI()
+        awlog("ddc volume: exit=\(r.0) out=\(r.1)")
     }
 
     private func refreshVolume() {
+        guard !terminating, !volumeSetPending, ddcResetWorkItem == nil else { return }
         detectDDCSerial { [weak self] in
-            guard let self = self, !self.ddcSerial.isEmpty else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                self.applyVolumeResult(self.ddcCall(["get", "volume"]), op: "get")
+            guard let self = self, let target = self.ddcTarget, !self.volumeSetPending else { return }
+            let generation = self.ddcEpoch.current
+            self.ddcSequence += 1
+            let sequence = self.ddcSequence
+            self.ddcQueue.async {
+                let list = self.runCLI("m1ddc", ["display", "list", "detailed"],
+                                       epoch: self.ddcEpoch, token: generation)
+                let same = list.0 == 0 &&
+                    chooseDDCDisplay(list.1, externalIDs: self.externalDisplayIDs()) == target
+                let r = same
+                    ? self.runCLI("m1ddc", ["display", "id=\(target.id)", "get", "volume"],
+                                  epoch: self.ddcEpoch, token: generation)
+                    : (-1, "display disconnected or replaced")
+                DispatchQueue.main.async {
+                    self.applyVolumeResult(r, generation: generation, sequence: sequence, target: target)
+                }
             }
         }
     }
@@ -1734,122 +1801,160 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var volumeSetWork: DispatchWorkItem?
 
     private func setVolume(_ value: Int) {
+        guard !terminating, let target = ddcTarget, ddcAvailable else { return }
         let v = max(0, min(100, value))
-        ddcVolume = v   // update locally first so the badge reacts instantly
+        let generation = ddcEpoch.current
+        ddcSequence += 1
+        let sequence = ddcSequence
+        let writeToken = ddcWriteEpoch.advance()
+        volumeSetPending = true
+        ddcVolume = v
         refreshUI()
-        // Debounce: wheel/drag fires continuously; send a single DDC write 200ms after
-        // the last event. Otherwise out-of-order async responses yank the thumb back
-        // to stale values (visible jitter).
         volumeSetWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                self.applyVolumeResult(self.ddcCall(["set", "volume", "\(v)"]), op: "set \(v)")
+            self.ddcQueue.async {
+                guard self.ddcEpoch.isCurrent(generation), self.ddcWriteEpoch.isCurrent(writeToken) else { return }
+                // Resolve the actual captured ID+serial again immediately before a
+                // write: display IDs can be recycled after a missed hot-plug event.
+                let list = self.runCLI("m1ddc", ["display", "list", "detailed"],
+                                       epoch: self.ddcWriteEpoch, token: writeToken)
+                let same = list.0 == 0 &&
+                    chooseDDCDisplay(list.1, externalIDs: self.externalDisplayIDs()) == target
+                // Hardware calls are serial; cancellation rejects queued old writes.
+                let r = same ? self.runCLI("m1ddc", ["display", "id=\(target.id)", "set", "volume", "\(v)"],
+                                           epoch: self.ddcWriteEpoch, token: writeToken)
+                             : (-1, "display changed; volume not written")
+                DispatchQueue.main.async {
+                    guard self.ddcEpoch.isCurrent(generation), sequence == self.ddcSequence else { return }
+                    self.volumeSetPending = false
+                    // Some m1ddc versions print no value on set; read back rather than
+                    // treating an empty success response as volume zero.
+                    if r.0 == 0 {
+                        self.refreshVolume()
+                    } else {
+                        self.applyVolumeResult(r, generation: generation, sequence: sequence, target: target)
+                    }
+                }
             }
         }
         volumeSetWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
 
-    // Each new recovery event (wake, hot-plug, manual fix, periodic check) gets a
-    // fresh retry budget. Otherwise recoveryRetries stays at 2 after the first
-    // failed event and all later events silently lose their retries.
-    private func beginRecoveryCycle() {
-        recoveryCycleID += 1
+    private func beginRecoveryCycle(uid: String) {
+        recoveryEpoch.advance()
+        recoveryTargetUID = uid
         recoveryRetryWorkItem?.cancel()
         recoveryRetryWorkItem = nil
         recoveryRetries = 0
-        // Only count coreaudiod failures logged after this recovery starts; delayed
-        // pre-fix log lines must not make a successful fix look like a failure.
-        logScanCursor = Date()
-        lastTimelineFailureAt = Date.distantPast
-        ignoreTimelineFailuresUntil = Date.distantPast
+    }
+
+    private func finishCancelledCycle() {
+        fixing = false
+        manualFixInFlight = false
+        recoveryTargetUID = nil
+        eligibleOutput = selectedDisplayOutput() != nil
+        if !eligibleOutput { isStuck = false; timelineSignal.clear() }
+        refreshUI()
     }
 
     private func retimeDisplay(reason: String) {
-        // Capture the recovery cycle: turning auto-fix off or starting a new recovery
-        // must not let an in-flight repair mutate audio/display state or UI counters.
+        guard !terminating, !repairWorkerBusy else { return }
         let cycle = recoveryCycleID
-        // The sample-rate toggle can emit a transient timeline failure while the DCP
-        // engine rebuilds; ignore log-detected failures for the whole repair window.
-        ignoreTimelineFailuresUntil = Date().addingTimeInterval(10)
-        lastTimelineFailureAt = Date.distantPast
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        guard let uid = recoveryTargetUID, selectedDisplayOutput()?.uid == uid else {
+            finishCancelledCycle(); return
+        }
+        let fallbackID = displayID
+        repairWorkerBusy = true
+        // Ignore failures timestamped during this repair, not merely scans that
+        // happen to return during it. Clear only when actually starting repair.
+        ignoreTimelineFailuresFrom = Date()
+        ignoreTimelineFailuresUntil = Date.distantFuture
+        logScanCursor = Date()
+        timelineSignal.clear()
+        recoveryQueue.async { [weak self] in
             guard let self = self else { return }
-            guard self.recoveryCycleID == cycle else {
-                awlog("retimeDisplay skipped — stale cycle \(cycle)")
-                return
+            func current() -> Bool {
+                self.recoveryEpoch.isCurrent(cycle) && self.selectedDisplayOutput()?.uid == uid
             }
-
-            self.restoreKnownGoodOutputIfNeeded()
-            // Primary fix: sample-rate switch forces the DCP audio engine rebuild
-            // (verified effective for the stuck state after deep sleep wake)
-            let sr = self.runCLI("setrate", [])
-            awlog("setrate: reason=\(reason) exit=\(sr.0) out=\(sr.1)")
-            Thread.sleep(forTimeInterval: 2)
-
-            // Fallback: if the rate switch failed, wake the display + resolution cycle
-            if sr.0 != 0 {
-                awlog("setrate failed, fallback to display cycle")
-                self.wakeDisplay()
-                _ = self.waitDisplayActive(8)
-                let cyc = self.runCLI("displayretime", ["cycle", "--id", "\(self.displayID)"])
-                awlog("cycle: exit=\(cyc.0) out=\(cyc.1)")
-                Thread.sleep(forTimeInterval: 2)
-            }
-
+            let result = executeRecovery(
+                isCurrent: current,
+                setRate: {
+                    let r = self.runCLI("setrate", ["--uid", uid], epoch: self.recoveryEpoch, token: cycle)
+                    awlog("setrate: reason=\(reason) exit=\(r.0) out=\(r.1)")
+                    Thread.sleep(forTimeInterval: 2)
+                    return r.0
+                },
+                fallbackTarget: { self.displayID == fallbackID ? fallbackID : nil },
+                waitForDisplay: { did in
+                    awlog("setrate failed, fallback to display cycle")
+                    return self.waitDisplayActive(did, cycle: cycle, uid: uid, timeout: 8)
+                },
+                cycleDisplay: { did in
+                    let r = self.runCLI("displayretime", ["cycle", "--id", "\(did)", "--uid", uid],
+                                        epoch: self.recoveryEpoch, token: cycle)
+                    awlog("cycle: exit=\(r.0) out=\(r.1)")
+                    Thread.sleep(forTimeInterval: 2)
+                    return r.0
+                })
+            let sr = result.sampleRate
+            let displayResult = result.display
             DispatchQueue.main.async {
-                guard self.recoveryCycleID == cycle else {
+                // Rollback failures are always logged by the helper even if the
+                // user cancelled. Never mask one with an AudioUnit probe.
+                let rollbackFailed = sr == 2 || displayResult == 2
+                self.repairWorkerBusy = false
+                self.ignoreTimelineFailuresUntil = Date().addingTimeInterval(2)
+                guard self.recoveryEpoch.isCurrent(cycle) else {
                     awlog("retimeDisplay result discarded — stale cycle \(cycle)")
+                    if rollbackFailed {
+                        self.repairIssue = .rollbackFailed
+                        self.prefs.set(true, forKey: "rollbackInterlock")
+                        self.sendNotification(title: self.t("rollbackFailed"), body: self.t("rollbackBody"))
+                    }
+                    self.refreshUI()
                     return
                 }
-                // Tearing down/rebuilding the DCP audio engine can emit a transient
-                // `1937010544` / timeline failure log; ignore failures for 2s after repair.
-                self.ignoreTimelineFailuresUntil = Date().addingTimeInterval(2)
-                self.lastTimelineFailureAt = Date.distantPast
+                self.timelineSignal.clear()
+                guard current() || rollbackFailed else {
+                    self.finishCancelledCycle(); return
+                }
                 self.fixCount += 1
-                self.isStuck = !self.probeAudio()
-                if !self.isStuck { self.rememberHealthyOutput() }
-                awlog("after fix: reason=\(reason) stuck=\(self.isStuck) retries=\(self.recoveryRetries) fixCount=\(self.fixCount)")
-
-                if self.isStuck && self.autoFix && self.recoveryRetries < 2 {
-                    self.recoveryRetries += 1
-                    self.suppressUntil = Date()
-                    // The current repair attempt is over; free `fixing` so the retry
-                    // work item can actually run (it guards on !fixing).
-                    self.fixing = false
-                    awlog("schedule recovery retry \(self.recoveryRetries) in 5s")
-                    let owner = self
-                    let cycle = self.recoveryCycleID
-                    let retry = DispatchWorkItem { [weak owner] in
-                        guard let owner = owner, owner.recoveryCycleID == cycle else { return }
-                        guard owner.autoFix else {
-                            owner.fixing = false
-                            owner.refreshUI()
-                            return
+                let healthy = !rollbackFailed && self.probeAudio()
+                let outcome = recoveryOutcome(sampleRate: sr, display: displayResult, audioHealthy: healthy)
+                self.isStuck = !healthy
+                self.repairIssue = outcome == .success ? nil : outcome
+                if outcome == .rollbackFailed { self.prefs.set(true, forKey: "rollbackInterlock") }
+                if outcome == .success { self.rememberHealthyOutput() }
+                awlog("after fix: reason=\(reason) outcome=\(outcome) retries=\(self.recoveryRetries) fixCount=\(self.fixCount)")
+                if let retryNumber = nextRetry(after: outcome, completedRetries: self.recoveryRetries, enabled: self.autoFix) {
+                    self.recoveryRetries = retryNumber
+                    let retry = DispatchWorkItem { [weak owner = self] in
+                        guard let self = owner, self.recoveryEpoch.isCurrent(cycle) else { return }
+                        guard self.autoFix, self.selectedDisplayOutput()?.uid == uid else {
+                            self.finishCancelledCycle(); return
                         }
-                        guard !owner.fixing else { return }
-                        owner.fixing = true
-                        owner.retimeDisplay(reason: "retry \(owner.recoveryRetries)")
+                        self.retimeDisplay(reason: "retry \(self.recoveryRetries)")
                     }
+                    // The same cycle owns fixing across the retry delay.
                     self.recoveryRetryWorkItem = retry
                     DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: retry)
                 } else {
-                    // Terminal state: notify once (success or exhausted retries).
-                    // If auto-fix was turned off mid-repair, stay quiet unless this was
-                    // an explicit manual fix.
                     let shouldNotify = self.manualFixInFlight || self.autoFix
                     self.manualFixInFlight = false
                     self.fixing = false
+                    self.recoveryTargetUID = nil
+                    self.recoveryRetryWorkItem = nil
                     self.suppressUntil = Date().addingTimeInterval(self.suppressInterval)
                     if shouldNotify {
-                        if self.isStuck {
-                            self.sendNotification(title: self.t("fixFail"), body: self.t("fixFailBody"))
-                        } else {
+                        if outcome == .rollbackFailed {
+                            self.sendNotification(title: self.t("rollbackFailed"), body: self.t("rollbackBody"))
+                        } else if outcome == .success {
                             self.sendNotification(title: self.t("fixOK"), body: self.t("fixOKBody"))
+                        } else {
+                            self.sendNotification(title: self.t("fixFail"), body: self.t("fixFailBody"))
                         }
-                    } else {
-                        awlog("result notification skipped — auto-fix disabled during repair")
                     }
                 }
                 self.refreshUI()
@@ -1858,8 +1963,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     @objc private func fixManual() {
-        guard !fixing else { return }
-        beginRecoveryCycle()
+        guard !terminating, !fixing, !repairWorkerBusy else { return }
+        guard let output = selectedDisplayOutput() else {
+            eligibleOutput = false
+            sendNotification(title: t("otherOutput"), body: t("otherOutputBody"))
+            refreshUI()
+            return
+        }
+        eligibleOutput = true
+        repairIssue = nil
+        // Explicit manual repair is the only way to clear the persistent safety
+        // interlock. Automatic cycles cannot treat a temporary mode as baseline.
+        prefs.set(false, forKey: "rollbackInterlock")
+        beginRecoveryCycle(uid: output.uid)
         fixing = true
         manualFixInFlight = true
         retimeDisplay(reason: "manual fix")
@@ -1871,7 +1987,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc private func turnOffDisplay() {
         awlog("display off requested (pmset displaysleepnow)")
         // Small delay so the menu finishes closing before the screen blanks.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self, !self.terminating else { return }
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
             p.arguments = ["displaysleepnow"]
@@ -1883,11 +2000,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
     @objc private func toggleAuto() {
+        guard !terminating else { return }
         autoFix.toggle()
         prefs.set(autoFix, forKey: "autoFix")
         if !autoFix {
             // Cancel any in-flight recovery so `fixing` can never stay stuck true.
-            recoveryCycleID += 1
+            recoveryEpoch.advance()
             recoveryRetryWorkItem?.cancel()
             recoveryRetryWorkItem = nil
             displayCheckWorkItem?.cancel()
@@ -1895,18 +2013,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             // Keep ddcResetWorkItem: an in-flight hot-plug DDC re-detect must still finish.
             manualFixInFlight = false
             fixing = false
+            recoveryTargetUID = nil
+            if !repairWorkerBusy { ignoreTimelineFailuresUntil = Date().addingTimeInterval(2) }
+            timelineSignal.clear()
             suppressUntil = Date()
         }
         refreshUI()
     }
-    @objc private func quitApp() {
-        if userActivityAssertion != 0 {
-            IOPMAssertionRelease(userActivityAssertion)
-            userActivityAssertion = 0
+    @objc private func quitApp() { NSApp.terminate(nil) }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminating else { return .terminateLater }
+        terminating = true
+        // Stop admission of all queued/new hardware work. Let admitted helpers
+        // complete rollback before replying to AppKit's normal quit request.
+        recoveryEpoch.advance()
+        ddcWriteEpoch.advance()
+        ddcEpoch.advance()
+        recoveryRetryWorkItem?.cancel()
+        displayCheckWorkItem?.cancel()
+        ddcResetWorkItem?.cancel()
+        volumeSetWork?.cancel()
+        timer?.invalidate()
+        updateTimer?.invalidate()
+        if let observer = outputObserver {
+            var address = defaultOutputAddress
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address,
+                                                   DispatchQueue.main, observer)
+            outputObserver = nil
         }
         stopPreventSleep()
         stopCoreAudioLogMonitor()
-        NSApp.terminate(nil)
+        let drained = DispatchGroup()
+        drained.enter()
+        recoveryQueue.async { drained.leave() }
+        drained.enter()
+        ddcQueue.async { drained.leave() }
+        // Worker completion sends its main-queue result before the queue marker,
+        // so an unverified rollback is persisted before the application exits.
+        drained.notify(queue: .main) { sender.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
     }
 }
 

@@ -44,9 +44,18 @@ SleepAudioFix automates this:
 1. **Event-driven detection** — listens for wake and display hot-plug notifications
    (light 30 s polling otherwise, near-zero resource use)
 2. **Auto fix** — retrains after wake; after display reconfiguration, waits for the
-   topology to settle and proactively restores the last known display-audio output
+   topology to settle and retrains only the currently selected DisplayPort/HDMI audio output.
+   It never changes your default output to a previous monitor.
 3. **Retry and fallback** — retries failed recovery twice; if the sample-rate switch
-   fails, forces a display mode cycle instead
+   fails and exactly one external display can be identified, attempts a temporary
+   display mode cycle and verifies restoration. With multiple external displays the
+   mode-cycle fallback is skipped rather than guessing. A rollback failure is reported
+   and blocks further automatic retries (including after relaunch) until you explicitly request a new repair.
+
+   Turning auto-fix off cancels future work; a helper already changing a setting is
+   allowed to finish restoring it before another recovery can start. Normal quit waits for
+   the active helper to finish; force quit cannot guarantee rollback. The DDC slider
+   is disabled if more than one eligible monitor is detected.
 
 Typical recovery time after waking: **under 40 seconds**, no manual intervention.
 
@@ -88,6 +97,9 @@ prefers the vendored copy but falls back to a system install.
 open AudioFix.app
 ```
 
+For hardware-free regression tests and Swift typechecking: `bash tests/run.sh`.
+This does not launch the app or change audio/display settings.
+
 ## Verified environment
 
 - Mac mini (M2), macOS 27.2.1 (26B131)
@@ -109,7 +121,7 @@ MIT — see `LICENSE`. `m1ddc` is bundled under its own MIT license, see
 
 **修复原理**：把默认输出设备的采样率在 48000 → 44100 → 48000 之间切换一次，强制 macOS 重建 DCP 音频引擎，无需断电重启显示器。
 
-**功能**：唤醒事件驱动自动检测（约 2 秒内）→ 自动切采样率修复（实测唤醒后约 36 秒恢复）；显示器热插拔后主动恢复；失败重试 2 次。附带 DDC 音量滑块（针对系统音量条无效的 DP 显示器）、状态栏音量角标、开机自启、图标样式切换、菜单中英切换、版本号显示（点击打开 GitHub）。修复结果系统通知（可开关）、一键导出诊断报告到桌面、自动检查更新（启动及每 6 小时，发现新版显示提示）。右键菜单栏图标展开菜单，左键单击无响应，双击触发小彩蛋，三击随机触发 10 种满屏彩蛋之一（全屏覆盖不挡操作，2.8 秒自动消失）。
+**功能**：唤醒事件驱动自动检测（约 2 秒内）→ 自动切采样率修复（实测唤醒后约 36 秒恢复）；显示器热插拔后仅修复当前所选 DP/HDMI 音频，不主动切回旧输出；失败重试 2 次。仅在唯一外接显示器明确时执行分辨率降级重训，无法恢复原设置时停止自动重试（重启仍保留）并显示错误，直到用户明确手动修复；关闭自动修复后不再启动新操作，已启动的辅助程序会先完成原设置回滚，正常退出会等待辅助程序结束。多个 DDC 目标有歧义时禁用音量控制。附带 DDC 音量滑块（针对系统音量条无效的 DP 显示器）、状态栏音量角标、开机自启、图标样式切换、菜单中英切换、版本号显示（点击打开 GitHub）。修复结果系统通知（可开关）、一键导出诊断报告到桌面、自动检查更新（启动及每 6 小时，发现新版显示提示）。右键菜单栏图标展开菜单，左键单击无响应，双击触发小彩蛋，三击随机触发 10 种满屏彩蛋之一（全屏覆盖不挡操作，2.8 秒自动消失）。
 
 **安装**：`brew tap yuxi1989/tap && brew install --cask macos-displayport-audio-fix`，或从 [Releases](https://github.com/yuxi1989/macos-displayport-audio-fix/releases/latest) 下载已公证的 DMG 直接安装。
 
