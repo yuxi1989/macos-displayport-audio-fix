@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 APP=AudioFix.app
 echo "→ Compiling Swift..."
-swiftc -O main.swift -o AudioFix
+swiftc -O RecoverySupport.swift main.swift -o AudioFix
 echo "→ Compiling CLI helpers (invoked by the app)..."
 swiftc -O displayretime.swift -o displayretime
 swiftc -O setrate.swift -o setrate
