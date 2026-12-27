@@ -794,6 +794,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                   button.frame.contains(event.locationInWindow) else { return event }
             if event.type == .rightMouseDown {
                 let b = button
+                // Pin the menu to the system appearance, not the status item button's
+                // wallpaper-derived vibrant appearance (macOS 26+ can make the button
+                // DarkAqua over a dark wallpaper region while the system is in Light mode).
+                self.statusMenu.appearance = NSApp.effectiveAppearance
                 self.statusMenu.popUp(positioning: nil,
                                       at: NSPoint(x: 0, y: b.bounds.height + 4),
                                       in: b)
