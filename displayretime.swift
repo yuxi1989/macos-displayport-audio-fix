@@ -100,7 +100,7 @@ case "cycle":
     }
     Thread.sleep(forTimeInterval: 2)
     let e2 = apply(cur)
-    if let a = applied {
+    if let a = applied, e2 == CGError.success {
         print("done alt=\(modeDesc(a)) back=\(e2.rawValue)")
     } else {
         print("FAILED all alt modes, lastErr=\(lastErr) back=\(e2.rawValue)")

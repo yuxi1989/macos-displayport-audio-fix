@@ -44,6 +44,14 @@ private func L(_ key: String, _ lang: String) -> String {
 
 private let logFile = "/tmp/audiowake.log"
 private let maxLogBytes = 2 * 1024 * 1024
+// ASCII numeric dates must not follow the user's system calendar (e.g. Buddhist/Japanese).
+private func fixedDateFormatter(_ format: String) -> DateFormatter {
+    let f = DateFormatter()
+    f.dateFormat = format
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.calendar = Calendar(identifier: .gregorian)
+    return f
+}
 // Shared-lock snapshot so diagnostics export never reads a half-written or half-trimmed line.
 private func readLogSnapshot() -> String? {
     let fd = open(logFile, O_RDONLY)
@@ -610,7 +618,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var knownGoodOutputUID = ""
     private var knownGoodOutputName = ""
 
-    // Auto update check (GitHub Releases API, cached in UserDefaults)
+    // Auto update check (GitHub Releases API, on launch and every 6h)
     private var updateAvailableVersion: String?
     private let updateCheckURL = "https://api.github.com/repos/yuxi1989/macos-displayport-audio-fix/releases/latest"
     private let updateCheckInterval: TimeInterval = 6 * 3600  // 6h
@@ -642,6 +650,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     // DDC volume: auto-detect the first external display with a non-empty AN Serial (DDC-capable)
     private var ddcSerial = ""
     private var ddcDetecting = false
+    private var ddcDetectGeneration = 0
     private var ddcVolume: Int = 0
     private var ddcAvailable = false
     private weak var volumeView: VolumeView?
@@ -659,7 +668,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let disabled = runLaunchctl(["print-disabled", "gui/\(getuid())"])
         guard disabled.contains("exit=0") else { return false }
         for line in disabled.split(separator: "\n") {
-            if line.contains("\"\(agentLabel)\"") && line.contains("=> true") { return false }
+            // `launchctl print-disabled` prints `"com.local.audiofix" => disabled` (or `enabled`).
+            if line.contains("\"\(agentLabel)\"") && line.contains("=> disabled") { return false }
         }
         return true
     }
@@ -669,6 +679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         if iconStyle < 0 || iconStyle >= iconStyles.count { iconStyle = 0 }
         autoFix = loadBoolPreference("autoFix", default: true)
         preventSleep = loadBoolPreference("preventSleep", default: false)
+        launchAtLoginOn = isLaunchAtLogin()
         awlog("app started, displayID=\(displayID), preventSleep=\(preventSleep), poll=\(Int(pollInterval))s, launchAtLogin=\(launchAtLoginOn)")
         NSApp.setActivationPolicy(.accessory)
         if preventSleep { startPreventSleep() }
@@ -676,7 +687,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         registerDisplayObserver()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         installStatusItemClickHandling()
-        launchAtLoginOn = isLaunchAtLogin()
         buildMenu()
         refreshUI()
         refreshVolume()   // read volume once at startup so the badge shows immediately
@@ -735,6 +745,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         // turning auto-fix off must not leave the volume slider bound to an old display.
         let ddcWork = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
+            // Invalidate any in-flight detection so it cannot write back a stale serial.
+            self.ddcDetectGeneration += 1
+            self.ddcDetecting = false
             self.ddcSerial = ""
             self.refreshVolume()
         }
@@ -875,7 +888,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             awlog("update check: remote=\(remote) local=\(self.appVersion) newer=\(newer)")
             DispatchQueue.main.async {
                 self.updateAvailableVersion = newer ? remote : nil
-                self.prefs.set(Date(), forKey: "lastUpdateCheck")
                 self.refreshUI()
             }
         }.resume()
@@ -995,8 +1007,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
         let text = lines.joined(separator: "\n")
 
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        let fmt = fixedDateFormatter("yyyyMMdd-HHmmss.SSS")
         let path = NSHomeDirectory() + "/Desktop/AudioFix-diagnostics-\(fmt.string(from: Date())).txt"
         do {
             try text.write(toFile: path, atomically: true, encoding: .utf8)
@@ -1398,8 +1409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                     self.logScanCursor = max(self.logScanCursor, end)
                     let out = output ?? ""
                     // --style compact emits millisecond precision: "2026-12-27 09:37:39.183 Df ..."
-                    let tsFmt = DateFormatter()
-                    tsFmt.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+                    let tsFmt = fixedDateFormatter("yyyy-MM-dd HH:mm:ss.SSS")
                     var found = false
                     for line in out.split(separator: "\n") {
                         guard line.count >= 23 else { continue }
@@ -1416,8 +1426,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                     }
                 }
             }
-            let fmt = DateFormatter()
-            fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            let fmt = fixedDateFormatter("yyyy-MM-dd HH:mm:ss")
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/log")
             p.arguments = [
@@ -1511,8 +1520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func runCheck(forceRecovery: Bool, reason: String) {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm:ss"
+        let fmt = fixedDateFormatter("HH:mm:ss")
         lastCheck = fmt.string(from: Date())
 
         // A topology change is a new event, not part of the previous fix cooldown.
@@ -1636,6 +1644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private func detectDDCSerial(onDone: @escaping () -> Void) {
         if !ddcSerial.isEmpty || ddcDetecting { onDone(); return }
         ddcDetecting = true
+        let generation = ddcDetectGeneration
         let targetID = self.displayID
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
@@ -1668,6 +1677,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             let via = found.isEmpty ? "none" : (matched.isEmpty ? "fallback" : "matched")
             awlog("ddc detect serial: target=\(targetID) exit=\(r.0) via=\(via) found=\(found.isEmpty ? "none" : found)")
             DispatchQueue.main.async {
+                guard self.ddcDetectGeneration == generation else {
+                    awlog("ddc detect result discarded — display topology changed")
+                    onDone()
+                    return
+                }
                 self.ddcSerial = found
                 self.ddcDetecting = false
                 if found.isEmpty {
@@ -1743,8 +1757,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     private func retimeDisplay(reason: String) {
+        // Capture the recovery cycle: turning auto-fix off or starting a new recovery
+        // must not let an in-flight repair mutate audio/display state or UI counters.
+        let cycle = recoveryCycleID
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
+            guard self.recoveryCycleID == cycle else {
+                awlog("retimeDisplay skipped — stale cycle \(cycle)")
+                return
+            }
 
             self.restoreKnownGoodOutputIfNeeded()
             // Primary fix: sample-rate switch forces the DCP audio engine rebuild
@@ -1764,6 +1785,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             }
 
             DispatchQueue.main.async {
+                guard self.recoveryCycleID == cycle else {
+                    awlog("retimeDisplay result discarded — stale cycle \(cycle)")
+                    return
+                }
                 self.fixCount += 1
                 self.isStuck = !self.probeAudio()
                 if !self.isStuck { self.rememberHealthyOutput() }

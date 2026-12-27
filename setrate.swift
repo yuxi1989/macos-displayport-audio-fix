@@ -59,6 +59,9 @@ let other: Float64 = abs(orig - 48000) < 100 ? 44100 : 48000
 let r1 = setRate(dev, other)
 Thread.sleep(forTimeInterval: 1.5)
 let r2 = setRate(dev, orig)
-print("toggle \(orig) -> \(other) -> \(getRate(dev))")
+let finalRate = getRate(dev)
+print("toggle \(orig) -> \(other) -> \(finalRate)")
 print("result=\(r1)/\(r2)")
-exit(r1 == noErr && r2 == noErr ? 0 : 1)
+// OSStatus can be noErr while the device silently keeps the alternate rate.
+let restored = abs(finalRate - orig) < 100
+exit(r1 == noErr && r2 == noErr && restored ? 0 : 1)
