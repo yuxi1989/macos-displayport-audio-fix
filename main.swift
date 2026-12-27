@@ -634,6 +634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     // coreaudiod timeline failures are the real symptom of the macOS 27 DCP bug;
     // monitor them as a second signal alongside the AudioUnit probe.
     private var lastTimelineFailureAt = Date.distantPast
+    private var ignoreTimelineFailuresUntil = Date.distantPast
     private var logScanCursor = Date()
     private var logMonitorTimer: Timer?
     private var logScanInFlight = false
@@ -1417,8 +1418,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                         if ts > cursor { found = true; break }
                     }
                     if found {
-                        self.lastTimelineFailureAt = Date()
-                        awlog("coreaudiod timeline failure detected")
+                        if Date() < self.ignoreTimelineFailuresUntil {
+                            awlog("coreaudiod timeline failure ignored (transient during repair)")
+                        } else {
+                            self.lastTimelineFailureAt = Date()
+                            awlog("coreaudiod timeline failure detected")
+                        }
                     }
                     self.logScanSuccessCount += 1
                     if self.logScanSuccessCount == 1 || self.logScanSuccessCount % 6 == 0 {
@@ -1754,12 +1759,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         // pre-fix log lines must not make a successful fix look like a failure.
         logScanCursor = Date()
         lastTimelineFailureAt = Date.distantPast
+        ignoreTimelineFailuresUntil = Date.distantPast
     }
 
     private func retimeDisplay(reason: String) {
         // Capture the recovery cycle: turning auto-fix off or starting a new recovery
         // must not let an in-flight repair mutate audio/display state or UI counters.
         let cycle = recoveryCycleID
+        // The sample-rate toggle can emit a transient timeline failure while the DCP
+        // engine rebuilds; ignore log-detected failures for the whole repair window.
+        ignoreTimelineFailuresUntil = Date().addingTimeInterval(10)
+        lastTimelineFailureAt = Date.distantPast
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             guard self.recoveryCycleID == cycle else {
@@ -1789,6 +1799,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                     awlog("retimeDisplay result discarded — stale cycle \(cycle)")
                     return
                 }
+                // Tearing down/rebuilding the DCP audio engine can emit a transient
+                // `1937010544` / timeline failure log; ignore failures for 2s after repair.
+                self.ignoreTimelineFailuresUntil = Date().addingTimeInterval(2)
+                self.lastTimelineFailureAt = Date.distantPast
                 self.fixCount += 1
                 self.isStuck = !self.probeAudio()
                 if !self.isStuck { self.rememberHealthyOutput() }
@@ -1797,6 +1811,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 if self.isStuck && self.autoFix && self.recoveryRetries < 2 {
                     self.recoveryRetries += 1
                     self.suppressUntil = Date()
+                    // The current repair attempt is over; free `fixing` so the retry
+                    // work item can actually run (it guards on !fixing).
+                    self.fixing = false
                     awlog("schedule recovery retry \(self.recoveryRetries) in 5s")
                     let owner = self
                     let cycle = self.recoveryCycleID
