@@ -1,7 +1,7 @@
 # SleepAudioFix
 
 ![Release](https://img.shields.io/github/v/release/yuxi1989/macos-displayport-audio-fix?logo=github)
-![License](https://img.shields.io/badge/License-MIT-blue.svg)
+[![License](https://img.shields.io/badge/License-MIT--NC-orange.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-macOS%2027%20·%20Apple%20Silicon-black?logo=apple)
 ![Homebrew Cask](https://img.shields.io/badge/brew%20tap-yuxi1989%2Ftap-orange?logo=homebrew)
 
@@ -110,8 +110,22 @@ specific monitor. If it works (or doesn't) for you, please open an issue.
 
 ## License
 
-MIT — see `LICENSE`. `m1ddc` is bundled under its own MIT license, see
-`LICENSE-m1ddc.txt`.
+SleepAudioFix's copyright-holder-owned code is licensed under a custom
+**MIT-style Non-Commercial License (MIT-NC)**. See [LICENSE](LICENSE) for the
+full terms.
+
+- Free to use, modify and redistribute for non-commercial purposes, with the
+  copyright and license notices retained.
+- Commercial use, resale, paid redistribution, or integration into a commercial
+  product or service requires prior written permission from the copyright holder.
+  For commercial licensing, contact the [maintainer](https://github.com/yuxi1989).
+- Previously MIT-licensed versions, including [v1.2.6](https://github.com/yuxi1989/macos-displayport-audio-fix/tree/v1.2.6),
+  retain their original license. This change is not retroactive.
+- Bundled `m1ddc` remains under its own [MIT license](LICENSE-m1ddc.txt). Other
+  third-party components remain subject to their respective terms.
+
+MIT-NC is a custom source-available license, not the standard MIT License or an
+OSI-approved open source license.
 
 ---
 
@@ -126,3 +140,5 @@ MIT — see `LICENSE`. `m1ddc` is bundled under its own MIT license, see
 **安装**：`brew tap yuxi1989/tap && brew install --cask macos-displayport-audio-fix`，或从 [Releases](https://github.com/yuxi1989/macos-displayport-audio-fix/releases/latest) 下载已公证的 DMG 直接安装。
 
 **构建**：`./build-app.sh && open AudioFix.app`（m1ddc 已内置于 `vendor/`，无需 brew 安装）
+
+**许可证**：SleepAudioFix 自有代码采用自定义 **MIT-NC（MIT 风格非商业许可证）**，允许免费用于非商业用途、修改与再分发，须保留版权及许可声明。商业使用（含商业运营、转售、收费分发或集成到商业产品/服务）须事先取得版权方书面授权。详见 [LICENSE](LICENSE)。此前按 MIT 授权发布的版本（包括 v1.2.6）继续适用原许可证；内置 m1ddc 仍保留其 [MIT 许可证](LICENSE-m1ddc.txt)，其他第三方组件适用各自许可。MIT-NC 不是标准 MIT 开源许可证。
