@@ -108,6 +108,20 @@ This does not launch the app or change audio/display settings.
 Other Mac/display combinations should work — the fix targets macOS itself, not a
 specific monitor. If it works (or doesn't) for you, please open an issue.
 
+## Community reproductions
+
+Independent report in [Apple Developer Forums, thread #863178](https://developer.apple.com/forums/thread/863178) (macOS 27.2.1, 26B131):
+
+- **Setup**: MacBook Pro (Late 2021, M1 Max) → Thunderbolt → Dell U2724DE → Thunderbolt → Dell U2724DE → 3.5 mm line-out → speakers. Two daisy-chained Thunderbolt displays, but audio output to only one display, without a Multi-Output Device (not yet tested with only one display connected).
+- **Symptoms**: display audio fails intermittently, mostly after waking from sleep; YouTube and Spotify appear to load forever, initially looking like a network problem.
+- **Test** (`time afplay /System/Library/Sounds/Glass.aiff`, changing only the output device):
+  - Dell display: `Error: AudioQueueStart failed ('stop') 10.206 s`
+  - Built-in speakers: plays normally `1.938 s`
+  - Dell display: `Error: AudioQueueStart failed ('stop') 10.197 s`
+- `1937010544 ('stop')` and the ~10 s timeout match the DCP audio timeline failure described above.
+- **Workaround**: changing the display's sample rate in Audio MIDI Setup and switching it back restores audio without a restart or replugging; switching output devices back and forth does not.
+- Filed as `FB26154145`, referencing `FB25041393`.
+
 ## License
 
 SleepAudioFix's copyright-holder-owned code is licensed under a custom
@@ -140,5 +154,7 @@ OSI-approved open source license.
 **安装**：`brew tap yuxi1989/tap && brew install --cask macos-displayport-audio-fix`，或从 [Releases](https://github.com/yuxi1989/macos-displayport-audio-fix/releases/latest) 下载已公证的 DMG 直接安装。
 
 **构建**：`./build-app.sh && open AudioFix.app`（m1ddc 已内置于 `vendor/`，无需 brew 安装）
+
+**社区复现**：[Apple 开发者论坛 #863178](https://developer.apple.com/forums/thread/863178) 有一条独立复现（macOS 27.2.1，M1 Max MacBook Pro → 菊花链双 Dell U2724DE → 3.5mm 音箱，仅输出到一台显示器、无 Multi-Output Device）：睡眠唤醒后间歇失声，`afplay` 报 `1937010544 ('stop')` 约 10.2 秒，内置扬声器正常 1.94 秒；Audio MIDI Setup 切采样率再切回可恢复，来回切输出设备无效。已提交 `FB26154145` 引用 `FB25041393`。
 
 **许可证**：SleepAudioFix 自有代码采用自定义 **MIT-NC（MIT 风格非商业许可证）**，允许免费用于非商业用途、修改与再分发，须保留版权及许可声明。商业使用（含商业运营、转售、收费分发或集成到商业产品/服务）须事先取得版权方书面授权。详见 [LICENSE](LICENSE)。此前按 MIT 授权发布的版本（包括 v1.2.6）继续适用原许可证；内置 m1ddc 仍保留其 [MIT 许可证](LICENSE-m1ddc.txt)，其他第三方组件适用各自许可。MIT-NC 不是标准 MIT 开源许可证。
