@@ -12,6 +12,8 @@ private enum L10n {
     static let table: [String: [String: String]] = [
         "en": [
             "fix": "Fix audio now…", "off": "Turn display off",
+            "testTone": "Play test tone", "testToneFailed": "Test tone could not play",
+            "testToneFailedBody": "The selected display audio output did not complete playback. Export diagnostics for details.",
             "auto": "Auto fix", "sleep": "Prevent display sleep", "login": "Launch at login",
             "quit": "Quit", "lang": "Language", "version": "Version",
             "stuck": "Status: audio stuck", "healthy": "Status: healthy",
@@ -29,6 +31,8 @@ private enum L10n {
         ],
         "zh": [
             "fix": "立即修复音频…", "off": "关闭显示器",
+            "testTone": "播放测试音", "testToneFailed": "测试音播放失败",
+            "testToneFailedBody": "所选显示器音频输出未完成播放。可导出诊断报告查看详情。",
             "auto": "自动修复", "sleep": "防止显示器休眠", "login": "开机自启",
             "quit": "退出", "lang": "语言", "version": "版本",
             "stuck": "状态：音频卡死", "healthy": "状态：正常",
@@ -518,7 +522,7 @@ private final class EggWindow: NSWindow {
     override var canBecomeMain: Bool { false }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation, UNUserNotificationCenterDelegate {
     private let prefs = UserDefaults.standard
     private lazy var lang: String = {
         // Manual choice wins; otherwise follow the system's preferred language.
@@ -625,6 +629,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var recoveryRetries = 0
     private let recoveryEpoch = OperationEpoch()
     private let recoveryQueue = DispatchQueue(label: "SleepAudioFix.recovery", qos: .userInitiated)
+    private let playbackProbe = PlaybackProbe()
+    private let testToneEpoch = OperationEpoch()
+    private var testingTone = false
+    private var repairDiagnostics: [RepairDiagnostic] = []
+    private var lastTestTone: (uid: String, reading: AudioProbeReading)?
     private var recoveryCycleID: Int { recoveryEpoch.current }
     private var recoveryTargetUID: String?
     private var outputObserver: AudioObjectPropertyListenerBlock?
@@ -1036,6 +1045,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             lines.append("default: (none)")
         }
         lines.append("")
+        lines.append("--- Recent recovery attempts (this session) ---")
+        if repairDiagnostics.isEmpty { lines.append("(none)") }
+        for diagnostic in repairDiagnostics.reversed() {
+            lines.append(contentsOf: diagnostic.reportLines)
+        }
+        if let lastTestTone {
+            lines.append("Latest manual test tone: uid=\(lastTestTone.uid) \(lastTestTone.reading.reportLine)")
+        }
+        lines.append("")
         lines.append("--- Log tail (last 200 lines) ---")
         if let log = readLogSnapshot() {
             let tail = log.split(separator: "\n").suffix(200).joined(separator: "\n")
@@ -1092,6 +1110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
         // ④ Actions
         m.addItem(menuItem(t("fix"), action: #selector(fixManual), key: "f"))
+        m.addItem(menuItem(t("testTone"), action: #selector(playTestTone), key: ""))
         m.addItem(menuItem(t("off"), action: #selector(turnOffDisplay), key: "d"))
         m.addItem(menuItem(t("export"), action: #selector(exportDiagnostics), key: "e"))
         m.addItem(NSMenuItem.separator())
@@ -1133,6 +1152,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     func menuWillOpen(_ menu: NSMenu) {
         launchAtLoginOn = isLaunchAtLogin()
         refreshVolume()
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard menuItem.action == #selector(playTestTone) else { return true }
+        return eligibleOutput && !terminating && !fixing && !repairWorkerBusy && !testingTone
     }
 
     // Fixed-size SF Symbol so menu items render correctly
@@ -1423,6 +1447,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     private func onAudioOutputChanged() {
         guard !terminating else { return }
+        testToneEpoch.advance()
         let uid = selectedDisplayOutput()?.uid
         logOutputUID = uid
         logScanCursor = Date()
@@ -1490,6 +1515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                     self.logScanCursor = max(self.logScanCursor, end)
                     let tsFmt = fixedDateFormatter("yyyy-MM-dd HH:mm:ss.SSS")
                     var failure: Date?
+                    var reportedOSStatus: Int32?
                     for line in (output ?? "").split(separator: "\n") {
                         guard line.count >= 23,
                               let ts = tsFmt.date(from: String(line.prefix(23))),
@@ -1500,9 +1526,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                               !(ts >= self.ignoreTimelineFailuresFrom && ts <= self.ignoreTimelineFailuresUntil)
                         else { continue }
                         failure = max(failure ?? ts, ts)
+                        if line.contains(String(coreAudioTimelineStopStatus)) { reportedOSStatus = coreAudioTimelineStopStatus }
                     }
                     if let failure = failure {
-                        self.timelineSignal.record(uid: uid, at: failure)
+                        self.timelineSignal.record(uid: uid, at: failure, osStatus: reportedOSStatus)
                         awlog("coreaudiod timeline failure detected for selected display output")
                         // Consume now, not at a later 30-second poll. If repairing or
                         // cooling down, the pending signal survives until next check.
@@ -1566,18 +1593,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     // AudioUnit start + device-is-running + recent coreaudiod timeline failure.
     // AudioUnit alone misses silent DCP failures where StartIO returns noErr but the
     // device never actually runs (`Device ... is not running` / error 1937010544).
-    private func probeAudio() -> Bool {
+    private func probeAudio(uid: String, timeline: TimelineSignal) -> AudioProbeReading {
+        func reading(_ state: AudioProbeReading.State, _ code: OSStatus? = nil, _ detail: String? = nil) -> AudioProbeReading {
+            AudioProbeReading(source: "AudioUnit", state: state, osStatus: code, detail: detail,
+                              timelineOSStatus: timeline.pending(for: uid) ? timeline.osStatus : nil)
+        }
         var au: AudioUnit?
         var desc = AudioComponentDescription(componentType: kAudioUnitType_Output,
                                              componentSubType: kAudioUnitSubType_DefaultOutput,
                                              componentManufacturer: kAudioUnitManufacturer_Apple,
                                              componentFlags: 0, componentFlagsMask: 0)
-        guard let comp = AudioComponentFindNext(nil, &desc) else { return false }
-        guard AudioComponentInstanceNew(comp, &au) == noErr, let unit = au else { return false }
-        guard AudioUnitInitialize(unit) == noErr else {
-            AudioComponentInstanceDispose(unit)
-            return false
-        }
+        guard let comp = AudioComponentFindNext(nil, &desc) else { return reading(.componentUnavailable) }
+        let create = AudioComponentInstanceNew(comp, &au)
+        guard create == noErr, let unit = au else { return reading(.apiFailure, create, "create unit") }
+        defer { AudioComponentInstanceDispose(unit) }
+        let initialize = AudioUnitInitialize(unit)
+        guard initialize == noErr else { return reading(.apiFailure, initialize, "initialize unit") }
+        defer { AudioUnitUninitialize(unit) }
 
         let render: AURenderCallback = { _, _, _, _, _, ioData in
             guard let ioData = ioData else { return noErr }
@@ -1588,17 +1620,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             return noErr
         }
         var cb = AURenderCallbackStruct(inputProc: render, inputProcRefCon: nil)
-        AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback,
-                             kAudioUnitScope_Input, 0, &cb,
-                             UInt32(MemoryLayout<AURenderCallbackStruct>.size))
+        let renderStatus = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback,
+                                                kAudioUnitScope_Input, 0, &cb,
+                                                UInt32(MemoryLayout<AURenderCallbackStruct>.size))
 
         let result = AudioOutputUnitStart(unit)
-        let running = result == noErr ? defaultOutputIsRunning() : false
-        if result == noErr { AudioOutputUnitStop(unit) }
-        AudioUnitUninitialize(unit)
-        AudioComponentInstanceDispose(unit)
-        let pending = selectedDisplayOutput().map { timelineSignal.pending(for: $0.uid) } ?? false
-        return result == noErr && running && !pending
+        guard result == noErr else {
+            let state: AudioProbeReading.State = result == coreAudioTimelineStopStatus ? .timelineFault : .apiFailure
+            return reading(state, result, "start unit")
+        }
+        let running = defaultOutputIsRunning()
+        AudioOutputUnitStop(unit)
+        guard selectedDisplayOutput()?.uid == uid else { return reading(.superseded, result) }
+        let state: AudioProbeReading.State = timeline.pending(for: uid) ? .timelineFault :
+            (running ? .healthy : .deviceNotRunning)
+        return renderStatus == noErr ? reading(state, result, "start unit") :
+            reading(state, renderStatus, "set render callback")
     }
 
     @objc private func check() {
@@ -1608,7 +1645,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private func runCheck(forceRecovery: Bool, reason: String) {
         // Keep ownership across the delayed recheck and retry; periodic/wake events
         // must not start a new cycle and reset the retry budget.
-        guard !terminating, !fixing, !repairWorkerBusy else { return }
+        guard !terminating, !fixing, !repairWorkerBusy, !testingTone else { return }
         lastCheck = fixedDateFormatter("HH:mm:ss").string(from: Date())
         guard let output = selectedDisplayOutput() else {
             eligibleOutput = false
@@ -1623,7 +1660,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         guard externalDisplayIDs().contains(where: { CGDisplayIsActive($0) != 0 && CGDisplayIsAsleep($0) == 0 }),
               Date() >= suppressUntil else { refreshUI(); return }
 
-        let healthy = probeAudio()
+        let before = probeAudio(uid: output.uid, timeline: timelineSignal)
+        guard before.state != .superseded else { return }
+        let healthy = before.healthy
         if healthy { rememberHealthyOutput() }
         isStuck = !healthy
         awlog("check: reason=\(reason) healthy=\(healthy) force=\(forceRecovery) autoFix=\(autoFix)")
@@ -1636,7 +1675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         fixing = true
         if forceRecovery {
             awlog("proactive recovery after display reconfiguration")
-            retimeDisplay(reason: reason)
+            retimeDisplay(reason: reason, before: before)
             return
         }
 
@@ -1648,10 +1687,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 self.finishCancelledCycle()
                 return
             }
-            let still = !self.probeAudio()
+            let confirmation = self.probeAudio(uid: output.uid, timeline: self.timelineSignal)
+            guard confirmation.state != .superseded else { self.finishCancelledCycle(); return }
+            let still = !confirmation.healthy
             awlog("recheck: stillStuck=\(still)")
             if still {
-                self.retimeDisplay(reason: reason)
+                self.retimeDisplay(reason: reason, before: before, confirmation: confirmation)
             } else {
                 self.fixing = false
                 self.recoveryTargetUID = nil
@@ -1859,13 +1900,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         refreshUI()
     }
 
-    private func retimeDisplay(reason: String) {
+    private func retimeDisplay(reason: String, before: AudioProbeReading? = nil, confirmation: AudioProbeReading? = nil) {
         guard !terminating, !repairWorkerBusy else { return }
         let cycle = recoveryCycleID
         guard let uid = recoveryTargetUID, selectedDisplayOutput()?.uid == uid else {
             finishCancelledCycle(); return
         }
         let fallbackID = displayID
+        let preRepairTimeline = timelineSignal
         repairWorkerBusy = true
         // Ignore failures timestamped during this repair, not merely scans that
         // happen to return during it. Clear only when actually starting repair.
@@ -1878,6 +1920,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             func current() -> Bool {
                 self.recoveryEpoch.isCurrent(cycle) && self.selectedDisplayOutput()?.uid == uid
             }
+            let before = before ?? (current() ?
+                self.probeAudio(uid: uid, timeline: preRepairTimeline) :
+                AudioProbeReading(source: "AudioUnit", state: .superseded))
             let result = executeRecovery(
                 isCurrent: current,
                 setRate: {
@@ -1900,13 +1945,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                 })
             let sr = result.sampleRate
             let displayResult = result.display
+            let rollbackFailed = sr == 2 || displayResult == 2
+            let after: AudioProbeReading
+            if !rollbackFailed, self.recoveryEpoch.isCurrent(cycle) {
+                let playback = self.checkPlayback(uid: uid, isCurrent: { self.recoveryEpoch.isCurrent(cycle) })
+                after = playback.diagnostic
+                awlog("post-repair playback: uid=\(uid) result=\(playback)")
+            } else {
+                after = AudioProbeReading(source: "AudioQueue", state: .skipped,
+                                          detail: rollbackFailed ? "rollback failed" : "repair superseded")
+            }
             DispatchQueue.main.async {
                 // Rollback failures are always logged by the helper even if the
-                // user cancelled. Never mask one with an AudioUnit probe.
-                let rollbackFailed = sr == 2 || displayResult == 2
+                // user cancelled. Never mask one with a playback probe.
                 self.repairWorkerBusy = false
                 self.ignoreTimelineFailuresUntil = Date().addingTimeInterval(2)
-                guard self.recoveryEpoch.isCurrent(cycle) else {
+                let cycleCurrent = self.recoveryEpoch.isCurrent(cycle)
+                let targetCurrent = cycleCurrent && (rollbackFailed || current())
+                let outcome: RepairOutcome = rollbackFailed ? .rollbackFailed : (targetCurrent ?
+                    recoveryOutcome(sampleRate: sr, display: displayResult, audioHealthy: after.healthy) : .cancelled)
+                let diagnostic = RepairDiagnostic(uid: uid, reason: reason, outcome: outcome,
+                                                  before: before, confirmation: confirmation, after: after)
+                self.repairDiagnostics.append(diagnostic)
+                if self.repairDiagnostics.count > 10 { self.repairDiagnostics.removeFirst() }
+                awlog("repair diagnostic: \(diagnostic.reportLines.joined(separator: " | "))")
+                guard cycleCurrent else {
                     awlog("retimeDisplay result discarded — stale cycle \(cycle)")
                     if rollbackFailed {
                         self.repairIssue = .rollbackFailed
@@ -1917,13 +1980,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                     return
                 }
                 self.timelineSignal.clear()
-                guard current() || rollbackFailed else {
+                guard targetCurrent else {
                     self.finishCancelledCycle(); return
                 }
                 self.fixCount += 1
-                let healthy = !rollbackFailed && self.probeAudio()
-                let outcome = recoveryOutcome(sampleRate: sr, display: displayResult, audioHealthy: healthy)
-                self.isStuck = !healthy
+                self.isStuck = !after.healthy
                 self.repairIssue = outcome == .success ? nil : outcome
                 if outcome == .rollbackFailed { self.prefs.set(true, forKey: "rollbackInterlock") }
                 if outcome == .success { self.rememberHealthyOutput() }
@@ -1935,7 +1996,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                         guard self.autoFix, self.selectedDisplayOutput()?.uid == uid else {
                             self.finishCancelledCycle(); return
                         }
-                        self.retimeDisplay(reason: "retry \(self.recoveryRetries)")
+                        self.retimeDisplay(reason: "retry \(self.recoveryRetries)", before: after)
                     }
                     // The same cycle owns fixing across the retry delay.
                     self.recoveryRetryWorkItem = retry
@@ -1963,7 +2024,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     @objc private func fixManual() {
-        guard !terminating, !fixing, !repairWorkerBusy else { return }
+        guard !terminating, !fixing, !repairWorkerBusy, !testingTone else { return }
         guard let output = selectedDisplayOutput() else {
             eligibleOutput = false
             sendNotification(title: t("otherOutput"), body: t("otherOutputBody"))
@@ -1979,6 +2040,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         fixing = true
         manualFixInFlight = true
         retimeDisplay(reason: "manual fix")
+    }
+
+    private func checkPlayback(
+        uid: String, mode: PlaybackProbe.Mode = .silent, isCurrent: @escaping () -> Bool
+    ) -> PlaybackProbe.Result {
+        playbackProbe.check(uid: uid, mode: mode, resolveTarget: {
+            guard let output = self.selectedDisplayOutput(), output.uid == uid else { return nil }
+            return (output.id, output.outputChannels)
+        }, isCurrent: isCurrent)
+    }
+
+    @objc private func playTestTone() {
+        guard !terminating, !fixing, !repairWorkerBusy, !testingTone,
+              let output = selectedDisplayOutput() else { return }
+        let uid = output.uid
+        let token = testToneEpoch.advance()
+        testingTone = true
+        recoveryQueue.async { [weak self] in
+            guard let self else { return }
+            let result = self.checkPlayback(uid: uid, mode: .testTone, isCurrent: {
+                self.testToneEpoch.isCurrent(token)
+            })
+            let reading = result.diagnostic
+            DispatchQueue.main.async {
+                self.testingTone = false
+                self.lastTestTone = (uid, reading)
+                awlog("manual test tone: uid=\(uid) \(reading.reportLine)")
+                guard !self.terminating, self.testToneEpoch.isCurrent(token),
+                      !reading.healthy else { return }
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = self.t("testToneFailed")
+                alert.informativeText = self.t("testToneFailedBody")
+                alert.runModal()
+            }
+        }
     }
 
     // One-click display off (pmset displaysleepnow). After the display wakes,
@@ -2028,6 +2125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         // Stop admission of all queued/new hardware work. Let admitted helpers
         // complete rollback before replying to AppKit's normal quit request.
         recoveryEpoch.advance()
+        testToneEpoch.advance()
         ddcWriteEpoch.advance()
         ddcEpoch.advance()
         recoveryRetryWorkItem?.cancel()

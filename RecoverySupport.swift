@@ -1,5 +1,7 @@
 import Foundation
 
+let coreAudioTimelineStopStatus: Int32 = 1937010544
+
 /// Cancellation and admission of hardware operations are synchronized. An admitted
 /// subprocess is allowed to finish its own rollback; later operations are rejected.
 final class OperationEpoch {
@@ -73,12 +75,53 @@ func parsedDDCVolume(_ output: String) -> Int? {
 struct TimelineSignal {
     private(set) var outputUID: String?
     private(set) var detectedAt: Date?
-    mutating func record(uid: String, at: Date) {
+    private(set) var osStatus: Int32?
+    mutating func record(uid: String, at: Date, osStatus: Int32? = nil) {
+        if outputUID != uid { self.osStatus = nil }
         outputUID = uid
         detectedAt = at
+        if let osStatus { self.osStatus = osStatus }
     }
     func pending(for uid: String) -> Bool { outputUID == uid && detectedAt != nil }
-    mutating func clear() { outputUID = nil; detectedAt = nil }
+    mutating func clear() { self = TimelineSignal() }
+}
+
+struct AudioProbeReading {
+    enum State: String {
+        case healthy, apiFailure, componentUnavailable, deviceNotRunning, timelineFault
+        case deviceUnavailable, superseded, busy, timedOut, skipped
+    }
+
+    let checkedAt = Date()
+    let source: String
+    let state: State
+    var osStatus: Int32? = nil
+    var detail: String? = nil
+    var timelineOSStatus: Int32? = nil
+
+    var healthy: Bool { state == .healthy }
+    var reportLine: String {
+        var line = "\(checkedAt) source=\(source) state=\(state.rawValue) OSStatus=\(osStatus.map(String.init) ?? "n/a")"
+        if let detail { line += " detail=\(detail)" }
+        if let timelineOSStatus { line += " timelineOSStatus=\(timelineOSStatus)" }
+        return line
+    }
+}
+
+struct RepairDiagnostic {
+    let uid: String
+    let reason: String
+    let outcome: RepairOutcome
+    let before: AudioProbeReading
+    let confirmation: AudioProbeReading?
+    let after: AudioProbeReading
+
+    var reportLines: [String] {
+        var lines = ["uid=\(uid) reason=\(reason) outcome=\(outcome)", "  before: \(before.reportLine)"]
+        if let confirmation { lines.append("  recheck: \(confirmation.reportLine)") }
+        lines.append("  after:  \(after.reportLine)")
+        return lines
+    }
 }
 
 enum RepairOutcome: Equatable {
@@ -136,7 +179,7 @@ func acceptsDDCResponse(
 func matchesTimelineFault(_ line: String, uid: String, name: String, uniqueEndpoint: Bool) -> Bool {
     let text = line.lowercased()
     let timeline = text.contains("could not establish a timeline")
-    let stop = text.contains("1937010544")
+    let stop = text.contains(String(coreAudioTimelineStopStatus))
     guard timeline || stop else { return false }
     let uidMatch = !uid.isEmpty && text.contains(uid.lowercased())
     let nameMatch = !name.isEmpty && name != "?" && text.contains(name.lowercased())

@@ -72,6 +72,48 @@ enum RecoveryTests {
         expect(nextRetry(after: .failed, completedRetries: 0, enabled: false) == nil,
                "disabled auto-fix cannot schedule retry")
 
+        let playbackProbe = PlaybackProbe()
+        expect(playbackProbe.check(uid: "display-A", resolveTarget: {
+            fatalError("cancelled verification must not resolve the target")
+        }, isCurrent: { false }) == .superseded, "cancelled repair skips playback verification")
+        expect(playbackProbe.check(uid: "display-A", resolveTarget: { nil },
+                                   isCurrent: { true }) == .unavailable,
+               "missing playback target cannot fall back to the default output")
+        expect(playbackProbe.waitForPlayback(timeout: .seconds(1)) { _ in
+            Thread.isMainThread ? .unavailable : .played
+        } == .played, "playback work runs in the background and reports its result")
+
+        let releaseProbe = DispatchSemaphore(value: 0)
+        expect(playbackProbe.waitForPlayback(timeout: .milliseconds(30)) { _ in
+            releaseProbe.wait()
+            return .played
+        } == .timedOut, "blocked playback returns a bounded timeout")
+        expect(playbackProbe.waitForPlayback(timeout: .seconds(1)) { _ in
+            fatalError("a timed-out probe still owns the worker")
+        } == .busy, "timed-out playback cannot overlap another probe")
+        releaseProbe.signal()
+
+        let failedAudioQueue = PlaybackProbe.Result.failed("start queue", coreAudioTimelineStopStatus).diagnostic
+        expect(failedAudioQueue.state == .timelineFault && failedAudioQueue.osStatus == 1937010544,
+               "AudioQueue's raw stop status is preserved")
+        let timeout = PlaybackProbe.Result.timedOut.diagnostic
+        expect(timeout.state == .timedOut && timeout.reportLine.contains("OSStatus=n/a"),
+               "software timeout does not invent an OSStatus")
+        let before = AudioProbeReading(source: "AudioUnit", state: .timelineFault, osStatus: 0,
+                                       timelineOSStatus: coreAudioTimelineStopStatus)
+        let skipped = AudioProbeReading(source: "AudioQueue", state: .skipped, detail: "rollback failed")
+        let diagnostic = RepairDiagnostic(uid: "display-A", reason: "periodic check", outcome: .rollbackFailed,
+                                          before: before, confirmation: nil, after: skipped)
+        let report = diagnostic.reportLines.joined(separator: "\n")
+        expect(report.contains("uid=display-A") && report.contains("outcome=rollbackFailed") &&
+               report.contains("source=AudioUnit state=timelineFault OSStatus=0") &&
+               report.contains("timelineOSStatus=1937010544") &&
+               report.contains("source=AudioQueue state=skipped OSStatus=n/a detail=rollback failed"),
+               "diagnostics pair the UID and before/after statuses even when rollback blocks verification")
+        expect(PlaybackProbe().check(uid: "display-A", mode: .testTone, resolveTarget: { nil },
+                                     isCurrent: { true }) == .unavailable,
+               "manual tone refuses to play when its target disappears")
+
         let single = """
         [1] ASUS
          - AN Serial: ABC
@@ -101,11 +143,13 @@ enum RecoveryTests {
                "valid volume range")
         var signal = TimelineSignal()
         let eventDate = Date(timeIntervalSince1970: 10)
-        signal.record(uid: "display-A", at: eventDate)
+        signal.record(uid: "display-A", at: eventDate, osStatus: coreAudioTimelineStopStatus)
+        signal.record(uid: "display-A", at: eventDate.addingTimeInterval(1))
+        expect(signal.osStatus == coreAudioTimelineStopStatus, "timeline signal keeps the observed raw status")
         expect(signal.pending(for: "display-A"), "timeline event stays pending across the next 30s poll")
         expect(!signal.pending(for: "display-B"), "timeline event scoped to selected output")
         signal.clear()
-        expect(!signal.pending(for: "display-A"), "timeline event explicitly consumed")
+        expect(!signal.pending(for: "display-A") && signal.osStatus == nil, "timeline event explicitly consumed")
         expect(matchesTimelineFault("DCP could not establish a timeline", uid: "A", name: "ASUS",
                                     uniqueEndpoint: true), "single endpoint DCP timeline signal")
         expect(!matchesTimelineFault("stopIOEngineGated", uid: "display-A", name: "ASUS",
