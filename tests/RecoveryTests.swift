@@ -114,6 +114,27 @@ enum RecoveryTests {
                                      isCurrent: { true }) == .unavailable,
                "manual tone refuses to play when its target disappears")
 
+        func endpointStatus(_ externalIDs: [UInt32]?, _ presence: AudioUIDPresence,
+                            uid: String = "display-A") -> DisplayAudioEndpointStatus {
+            DisplayAudioEndpointStatus(knownGoodUID: uid, onlineExternalIDs: externalIDs, presence: presence)
+        }
+        expect(endpointStatus([42], .absent, uid: "") == .noKnownGoodUID,
+               "no missing endpoint is reported before a display audio UID has been verified")
+        expect(endpointStatus(nil, .absent) == .displayEnumerationUnavailable,
+               "a failed display enumeration is not an empty topology")
+        expect(endpointStatus([], .absent) == .noOnlineExternalDisplay,
+               "an unplugged last output with no online external displays is not a missing endpoint fault")
+        expect(endpointStatus([42, 43], .present) == .uidPresent,
+               "an enumerated UID remains present even in a multi-display setup")
+        expect(endpointStatus([42], .unavailable) == .audioEnumerationUnavailable,
+               "partial or timed-out CoreAudio enumeration cannot confirm a missing UID")
+        let missingSingle = endpointStatus([42], .absent)
+        expect(missingSingle == .uidMissingWithExternalDisplay && missingSingle.attribution?.contains("unverified") == true,
+               "a missing UID with one online display is reported without claiming a physical match")
+        let missingMultiple = endpointStatus([42, 43], .absent)
+        expect(missingMultiple == .uidMissingWithAmbiguousDisplays && missingMultiple.attribution?.contains("Ambiguous") == true,
+               "a missing UID with multiple online displays is marked ambiguous")
+
         let single = """
         [1] ASUS
          - AN Serial: ABC

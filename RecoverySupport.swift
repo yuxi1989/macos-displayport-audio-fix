@@ -124,6 +124,36 @@ struct RepairDiagnostic {
     }
 }
 
+enum AudioUIDPresence {
+    case present, absent, unavailable
+}
+
+enum DisplayAudioEndpointStatus: String {
+    case noKnownGoodUID, noOnlineExternalDisplay, displayEnumerationUnavailable
+    case uidPresent, audioEnumerationUnavailable, uidMissingWithExternalDisplay
+    case uidMissingWithAmbiguousDisplays
+
+    init(knownGoodUID: String, onlineExternalIDs: [UInt32]?, presence: AudioUIDPresence) {
+        guard !knownGoodUID.isEmpty else { self = .noKnownGoodUID; return }
+        guard let onlineExternalIDs else { self = .displayEnumerationUnavailable; return }
+        guard !onlineExternalIDs.isEmpty else { self = .noOnlineExternalDisplay; return }
+        switch presence {
+        case .present: self = .uidPresent
+        case .unavailable: self = .audioEnumerationUnavailable
+        case .absent:
+            self = onlineExternalIDs.count > 1 ? .uidMissingWithAmbiguousDisplays : .uidMissingWithExternalDisplay
+        }
+    }
+
+    var attribution: String? {
+        switch self {
+        case .uidMissingWithAmbiguousDisplays: return "Ambiguous: multiple external displays are online; the missing UID cannot be attributed to one display."
+        case .uidMissingWithExternalDisplay: return "One external display is online; the association between the UID and that display is unverified."
+        default: return nil
+        }
+    }
+}
+
 enum RepairOutcome: Equatable {
     case cancelled
     case success

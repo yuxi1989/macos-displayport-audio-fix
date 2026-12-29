@@ -583,14 +583,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     ]
     private var iconStyle = 0
 
+    private static func onlineDisplayIDs() -> [CGDirectDisplayID]? {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success else { return nil }
+        guard count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return nil }
+        return ids.prefix(Int(count)).filter { $0 != 0 }
+    }
+
     // There is no reliable audio UID -> CG display mapping for every monitor.
     // A mode-cycle fallback is safe only with one unambiguous external display.
     private func externalDisplayIDs() -> [CGDirectDisplayID] {
-        var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
-        return ids.prefix(Int(count)).filter { $0 != 0 && CGDisplayIsBuiltin($0) == 0 }
+        Self.onlineDisplayIDs()?.filter { CGDisplayIsBuiltin($0) == 0 } ?? []
     }
 
     private var displayID: CGDirectDisplayID? {
@@ -634,6 +639,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var testingTone = false
     private var repairDiagnostics: [RepairDiagnostic] = []
     private var lastTestTone: (uid: String, reading: AudioProbeReading)?
+    private var diagnosticAudioReadInFlight = false
     private var recoveryCycleID: Int { recoveryEpoch.current }
     private var recoveryTargetUID: String?
     private var outputObserver: AudioObjectPropertyListenerBlock?
@@ -1024,26 +1030,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         lines.append("App version: \(appVersion)")
         lines.append("macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
         lines.append("Auto fix: \(autoFix), fixes so far: \(fixCount), stuck now: \(isStuck)")
-        lines.append("Known-good output: \(knownGoodOutputName) uid=\(knownGoodOutputUID)")
-        lines.append("Target display ID: \(String(describing: displayID))")
+        let knownGoodUID = knownGoodOutputUID
+        let onlineIDs = Self.onlineDisplayIDs()
+        let externalIDs = onlineIDs?.filter { CGDisplayIsBuiltin($0) == 0 }
+        let externalIDList = externalIDs.map { $0.isEmpty ? "(none)" : $0.map(String.init).joined(separator: ", ") }
+        let targetDisplayID = externalIDs?.count == 1 ? externalIDs?.first : nil
+        lines.append("Known-good output: \(knownGoodOutputName) uid=\(knownGoodUID)")
+        lines.append("Target display ID: \(String(describing: targetDisplayID))")
         lines.append("Pending coreaudiod timeline failure: \(String(describing: timelineSignal.detectedAt))")
         lines.append("")
         lines.append("--- Displays ---")
-        var cnt: UInt32 = 0
-        CGGetOnlineDisplayList(0, nil, &cnt)
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(cnt))
-        CGGetOnlineDisplayList(cnt, &ids, &cnt)
-        for id in ids {
+        if onlineIDs == nil { lines.append("(enumeration unavailable)") }
+        for id in onlineIDs ?? [] {
             let mode = CGDisplayCopyDisplayMode(id)
             lines.append("id=\(id) active=\(CGDisplayIsActive(id) != 0) main=\(CGDisplayIsMain(id) != 0) builtin=\(CGDisplayIsBuiltin(id) != 0) logical=\(mode?.width ?? 0)x\(mode?.height ?? 0) backing=\(mode?.pixelWidth ?? 0)x\(mode?.pixelHeight ?? 0) @\(Int(mode?.refreshRate ?? 0))Hz")
         }
         lines.append("")
         lines.append("--- Audio outputs ---")
-        if let out = defaultOutputSnapshot() {
-            lines.append("default: \(out.name) uid=\(out.uid) transport=\(out.transport) channels=\(out.outputChannels)")
-        } else {
-            lines.append("default: (none)")
-        }
+        let reportPrefix = lines
+        lines = []
         lines.append("")
         lines.append("--- Recent recovery attempts (this session) ---")
         if repairDiagnostics.isEmpty { lines.append("(none)") }
@@ -1061,10 +1066,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         } else {
             lines.append("(no log file)")
         }
-        let text = lines.joined(separator: "\n")
-
+        let reportSuffix = lines
         let fmt = fixedDateFormatter("yyyyMMdd-HHmmss.SSS")
         let path = NSHomeDirectory() + "/Desktop/AudioFix-diagnostics-\(fmt.string(from: Date())).txt"
+        readDiagnosticAudio(knownGoodUID: knownGoodUID, externalIDs: externalIDs) { output, status in
+            var audio = [
+                output,
+                "",
+                "--- Display audio endpoint ---",
+                "Last known-good UID: \(knownGoodUID.isEmpty ? "(none this session)" : knownGoodUID)",
+                "Online external display IDs: \(externalIDList ?? "unavailable")",
+                "Status: \(status.rawValue)",
+            ]
+            if let attribution = status.attribution { audio.append(attribution) }
+            self.writeDiagnostics((reportPrefix + audio + reportSuffix).joined(separator: "\n"), to: path)
+        }
+    }
+
+    private func writeDiagnostics(_ text: String, to path: String) {
         do {
             try text.write(toFile: path, atomically: true, encoding: .utf8)
             awlog("diagnostics exported: \(path)")
@@ -1072,6 +1091,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         } catch {
             awlog("diagnostics export failed: \(error)")
             sendNotification(title: t("exportFail"), body: t("exportFailBody"))
+        }
+    }
+
+    private func readDiagnosticAudio(
+        knownGoodUID: String, externalIDs: [CGDirectDisplayID]?,
+        completion: @escaping (String, DisplayAudioEndpointStatus) -> Void
+    ) {
+        let unavailable = DisplayAudioEndpointStatus(knownGoodUID: knownGoodUID, onlineExternalIDs: externalIDs,
+                                                     presence: .unavailable)
+        guard !diagnosticAudioReadInFlight else {
+            completion("default: (audio query already in progress)", unavailable)
+            return
+        }
+        diagnosticAudioReadInFlight = true
+        let deadline = DispatchTime.now() + .seconds(2)
+        var delivered = false
+        func finish(_ output: String, _ status: DisplayAudioEndpointStatus) {
+            guard !delivered else { return }
+            delivered = true
+            completion(output, status)
+        }
+        DispatchQueue.main.asyncAfter(deadline: deadline) {
+            finish("default: (audio query timed out)", unavailable)
+        }
+        DispatchQueue.global(qos: .utility).async {
+            var presence: AudioUIDPresence = .unavailable
+            if !knownGoodUID.isEmpty, let externalIDs, !externalIDs.isEmpty {
+                presence = Self.enumeratedAudioUID(knownGoodUID)
+                if presence == .absent,
+                   Self.onlineDisplayIDs()?.filter({ CGDisplayIsBuiltin($0) == 0 }).sorted() != externalIDs.sorted() {
+                    presence = .unavailable
+                }
+            }
+            let status = DisplayAudioEndpointStatus(knownGoodUID: knownGoodUID, onlineExternalIDs: externalIDs,
+                                                    presence: presence)
+            let output = self.defaultOutputSnapshot().map {
+                "default: \($0.name) uid=\($0.uid) transport=\($0.transport) channels=\($0.outputChannels)"
+            } ?? "default: (none)"
+            DispatchQueue.main.async {
+                self.diagnosticAudioReadInFlight = false
+                if DispatchTime.now() < deadline { finish(output, status) }
+            }
         }
     }
 
@@ -1363,11 +1424,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return nil
         }
 
-        var uid: Unmanaged<CFString>?
-        address.mSelector = kAudioDevicePropertyDeviceUID
-        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &uid) == noErr else { return nil }
-        let uidValue = uid?.takeRetainedValue() as String? ?? ""
+        guard let uidValue = Self.audioDeviceUID(id) else { return nil }
 
         var name: Unmanaged<CFString>?
         address.mSelector = kAudioObjectPropertyName
@@ -1403,18 +1460,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return output
     }
 
-    private func displayAudioEndpointCount() -> Int {
+    private static func audioDeviceUID(_ id: AudioDeviceID) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var uid: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &uid) == noErr else { return nil }
+        return uid?.takeRetainedValue() as String? ?? ""
+    }
+
+    private static func audioDeviceIDs() -> [AudioDeviceID]? {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr, size > 0 else { return 0 }
-        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &ids) == noErr else { return 0 }
+        let stride = UInt32(MemoryLayout<AudioDeviceID>.stride)
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return nil }
+        guard size > 0 else { return [] }
+        let capacity = size
+        guard capacity % stride == 0 else { return nil }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(capacity / stride))
+        let status = ids.withUnsafeMutableBufferPointer {
+            AudioObjectGetPropertyData(system, &address, 0, nil, &size, $0.baseAddress!)
+        }
+        guard status == noErr, size <= capacity, size % stride == 0 else { return nil }
+        return Array(ids.prefix(Int(size / stride)))
+    }
+
+    private static func enumeratedAudioUID(_ expectedUID: String) -> AudioUIDPresence {
+        guard let ids = audioDeviceIDs() else { return .unavailable }
+        var complete = true
+        for id in ids {
+            guard let uid = audioDeviceUID(id), !uid.isEmpty else { complete = false; continue }
+            if uid == expectedUID { return .present }
+        }
+        // A negative result needs a complete walk and stable device enumeration.
+        guard complete, audioDeviceIDs()?.sorted() == ids.sorted() else { return .unavailable }
+        return .absent
+    }
+
+    private func displayAudioEndpointCount() -> Int {
+        guard let ids = Self.audioDeviceIDs() else { return 0 }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         return ids.filter { id in
             var transport: UInt32 = 0
             var transportSize = UInt32(MemoryLayout<UInt32>.size)
-            address.mSelector = kAudioDevicePropertyTransportType
             return AudioObjectGetPropertyData(id, &address, 0, nil, &transportSize, &transport) == noErr &&
                 (transport == kAudioDeviceTransportTypeDisplayPort || transport == kAudioDeviceTransportTypeHDMI)
         }.count
