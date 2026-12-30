@@ -67,6 +67,10 @@ Typical recovery time after waking: **under 40 seconds**, no manual intervention
 - 🫘 **Status bar volume badge** — current volume shown as a colored badge on the
   menu bar icon
 - 🎨 **8 status bar icon styles** — mono SF Symbols or colorful emoji
+- **Optional menu bar auto-hide** — the icon is always shown by default. Enable
+  “Show icon only for display audio” to show it when the default sound output is
+  DisplayPort or HDMI. If it is hidden, open SleepAudioFix again from Finder to
+  reveal it temporarily and access the menu.
 - 🚀 **Launch at login** — optional LaunchAgent
 - ⚙️ **Manual recovery** — "Fix audio now" from the menu
 - 🌙 **Turn display off** — one-click display sleep (`pmset displaysleepnow`);
@@ -152,6 +156,8 @@ OSI-approved open source license.
 **功能**：唤醒事件驱动自动检测（约 2 秒内）→ 自动切采样率修复（实测唤醒后约 36 秒恢复）；显示器热插拔后仅修复当前所选 DP/HDMI 音频，不主动切回旧输出；失败重试 2 次。仅在唯一外接显示器明确时执行分辨率降级重训，无法恢复原设置时停止自动重试（重启仍保留）并显示错误，直到用户明确手动修复；关闭自动修复后不再启动新操作，已启动的辅助程序会先完成原设置回滚，正常退出会等待辅助程序结束。多个 DDC 目标有歧义时禁用音量控制。附带 DDC 音量滑块（针对系统音量条无效的 DP 显示器）、状态栏音量角标、开机自启、图标样式切换、菜单中英切换、版本号显示（点击打开 GitHub）。修复结果系统通知（可开关）、一键导出诊断报告到桌面、自动检查更新（启动及每 6 小时，发现新版显示提示）。右键菜单栏图标展开菜单，左键单击无响应，双击触发小彩蛋，三击随机触发 10 种满屏彩蛋之一（全屏覆盖不挡操作，2.8 秒自动消失）。
 
 **安装**：`brew tap yuxi1989/tap && brew install --cask macos-displayport-audio-fix`，或从 [Releases](https://github.com/yuxi1989/macos-displayport-audio-fix/releases/latest) 下载已公证的 DMG 直接安装。
+
+菜单栏图标默认常显。勾选「仅在使用显示器音频时显示图标」后，图标会在默认声音输出为 DP 或 HDMI 时显示。图标隐藏后，可在 Finder 中重新打开应用，临时显示图标并使用右键菜单。
 
 **构建**：`./build-app.sh && open AudioFix.app`（m1ddc 已内置于 `vendor/`，无需 brew 安装）
 

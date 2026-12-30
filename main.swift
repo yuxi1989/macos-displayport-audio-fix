@@ -15,6 +15,7 @@ private enum L10n {
             "testTone": "Play test tone", "testToneFailed": "Test tone could not play",
             "testToneFailedBody": "The selected display audio output did not complete playback. Export diagnostics for details.",
             "auto": "Auto fix", "sleep": "Prevent display sleep", "login": "Launch at login",
+            "iconDisplayAudioOnly": "Show icon only for display audio",
             "quit": "Quit", "lang": "Language", "version": "Version",
             "stuck": "Status: audio stuck", "healthy": "Status: healthy",
             "otherOutput": "Status: no display audio selected", "repairFailed": "Status: recovery failed",
@@ -34,6 +35,7 @@ private enum L10n {
             "testTone": "播放测试音", "testToneFailed": "测试音播放失败",
             "testToneFailedBody": "所选显示器音频输出未完成播放。可导出诊断报告查看详情。",
             "auto": "自动修复", "sleep": "防止显示器休眠", "login": "开机自启",
+            "iconDisplayAudioOnly": "仅在使用显示器音频时显示图标",
             "quit": "退出", "lang": "语言", "version": "版本",
             "stuck": "状态：音频卡死", "healthy": "状态：正常",
             "otherOutput": "状态：未选择显示器音频", "repairFailed": "状态：修复失败",
@@ -605,6 +607,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private var statusItem: NSStatusItem!
     private var statusMenu: NSMenu!
+    private var iconDisplayAudioOnly = false
+    private var iconHasDisplayOutput = false
+    private var iconOutputRetry: DispatchWorkItem?
+    private var reopenRevealDeadline: DispatchTime?
+    private var statusMenuIsOpen = false
     private var timer: Timer?
     private var updateTimer: Timer?
     private let pollInterval: TimeInterval = 30    // fallback poll; event-driven path handles fast response
@@ -678,6 +685,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let name: String
         let transport: UInt32
         let outputChannels: UInt32
+
+        var isDisplayTransport: Bool {
+            transport == kAudioDeviceTransportTypeDisplayPort || transport == kAudioDeviceTransportTypeHDMI
+        }
+
+        var isDisplayOutput: Bool {
+            isDisplayTransport && !uid.isEmpty && outputChannels > 0
+        }
     }
 
     // DDC volume: one unambiguous external DDC-capable display (ID + EDID serial).
@@ -714,6 +729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     func applicationDidFinishLaunching(_ notification: Notification) {
         iconStyle = prefs.integer(forKey: "iconStyle")
         if iconStyle < 0 || iconStyle >= iconStyles.count { iconStyle = 0 }
+        iconDisplayAudioOnly = prefs.bool(forKey: "iconDisplayAudioOnly")
         autoFix = loadBoolPreference("autoFix", default: true)
         preventSleep = loadBoolPreference("preventSleep", default: false)
         if prefs.bool(forKey: "rollbackInterlock") { repairIssue = .rollbackFailed }
@@ -727,6 +743,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         installStatusItemClickHandling()
         buildMenu()
+        refreshIconOutput()
         refreshUI()
         refreshVolume()   // read volume once at startup so the badge shows immediately
         check()
@@ -795,6 +812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         awlog("display reconfiguration → check in 3s")
         let ddcWork = DispatchWorkItem { [weak self] in
             self?.ddcResetWorkItem = nil
+            self?.refreshIconOutput()
             self?.refreshVolume()
         }
         ddcResetWorkItem = ddcWork
@@ -1189,6 +1207,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let notify = menuItem(t("notify"), action: #selector(toggleNotify), key: "n")
         notify.tag = 12
         m.addItem(notify)
+        let iconVisibility = menuItem(t("iconDisplayAudioOnly"), action: #selector(toggleIconDisplayAudioOnly), key: "")
+        iconVisibility.tag = 13
+        m.addItem(iconVisibility)
         m.addItem(NSMenuItem.separator())
 
         // ⑥ Language switch + version display
@@ -1211,8 +1232,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        statusMenuIsOpen = true
         launchAtLoginOn = isLaunchAtLogin()
         refreshVolume()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        statusMenuIsOpen = false
+        DispatchQueue.main.async { [weak self] in self?.expireReopenReveal() }
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -1308,6 +1335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         statusMenu.item(withTag: 4)?.state = autoFix ? .on : .off
         statusMenu.item(withTag: 5)?.state = preventSleep ? .on : .off
         statusMenu.item(withTag: 6)?.state = launchAtLoginOn ? .on : .off
+        statusMenu.item(withTag: 13)?.state = iconDisplayAudioOnly ? .on : .off
         statusMenu.item(withTag: 12)?.state = notifyEnabled ? .on : .off
         statusMenu.item(withTag: 12)?.attributedTitle = styledTitle(
             notifyEnabled && !notificationAuthorized
@@ -1324,9 +1352,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             statusMenu.item(withTag: 11)?.isHidden = true
         }
 
+        refreshStatusItemVisibility()
         guard let button = statusItem.button else { return }
         button.image = statusImage()
         button.toolTip = eggActive ? "bilibili (゜-゜)つロ 干杯~" : t(statusKey)
+    }
+
+    private func refreshStatusItemVisibility() {
+        let visible = !iconDisplayAudioOnly || iconHasDisplayOutput || reopenRevealDeadline != nil || repairIssue == .rollbackFailed
+        guard statusItem.isVisible != visible else { return }
+        statusItem.isVisible = visible
+        awlog("menu bar icon \(visible ? "shown" : "hidden")")
+    }
+
+    @objc private func toggleIconDisplayAudioOnly() {
+        iconDisplayAudioOnly.toggle()
+        prefs.set(iconDisplayAudioOnly, forKey: "iconDisplayAudioOnly")
+        reopenRevealDeadline = nil
+        iconOutputRetry?.cancel()
+        iconOutputRetry = nil
+        if iconDisplayAudioOnly { refreshIconOutput() }
+        refreshUI()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        guard !terminating, iconDisplayAudioOnly,
+              !statusItem.isVisible || reopenRevealDeadline != nil else { return false }
+        let deadline = DispatchTime.now() + 15
+        reopenRevealDeadline = deadline
+        refreshStatusItemVisibility()
+        DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in self?.expireReopenReveal() }
+        return false
+    }
+
+    private func expireReopenReveal() {
+        guard !terminating, !statusMenuIsOpen,
+              let deadline = reopenRevealDeadline, DispatchTime.now() >= deadline else { return }
+        reopenRevealDeadline = nil
+        refreshStatusItemVisibility()
     }
 
     @objc private func toggleLanguage() {
@@ -1431,10 +1494,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         AudioObjectGetPropertyData(id, &address, 0, nil, &size, &name)
 
-        var transport = UInt32(0)
+        var transport = kAudioDeviceTransportTypeUnknown
         address.mSelector = kAudioDevicePropertyTransportType
         size = UInt32(MemoryLayout<UInt32>.size)
-        AudioObjectGetPropertyData(id, &address, 0, nil, &size, &transport)
+        if AudioObjectGetPropertyData(id, &address, 0, nil, &size, &transport) != noErr {
+            transport = kAudioDeviceTransportTypeUnknown
+        }
 
         address.mSelector = kAudioDevicePropertyStreamConfiguration
         address.mScope = kAudioObjectPropertyScopeOutput
@@ -1453,11 +1518,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func selectedDisplayOutput() -> AudioOutputSnapshot? {
-        guard let output = defaultOutputSnapshot(), !output.uid.isEmpty,
-              output.outputChannels > 0,
-              output.transport == kAudioDeviceTransportTypeDisplayPort
-                || output.transport == kAudioDeviceTransportTypeHDMI else { return nil }
+        guard let output = defaultOutputSnapshot(), output.isDisplayOutput else { return nil }
         return output
+    }
+
+    private func refreshIconOutput() {
+        guard !terminating, iconDisplayAudioOnly else { return }
+        updateIconOutput(defaultOutputSnapshot())
+    }
+
+    private func updateIconOutput(_ output: AudioOutputSnapshot?, retryUnavailable: Bool = true) {
+        guard iconDisplayAudioOnly else { return }
+        // Keep the current visibility while Core Audio rebuilds a display endpoint.
+        let unavailable = output == nil || output?.transport == kAudioDeviceTransportTypeUnknown ||
+            (output?.isDisplayTransport == true && output?.isDisplayOutput == false)
+        if unavailable && retryUnavailable {
+            guard iconOutputRetry == nil else { return }
+            let retry = DispatchWorkItem { [weak self] in
+                guard let self, !self.terminating else { return }
+                self.iconOutputRetry = nil
+                self.updateIconOutput(self.defaultOutputSnapshot(), retryUnavailable: false)
+            }
+            iconOutputRetry = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: retry)
+            return
+        }
+        iconOutputRetry?.cancel()
+        iconOutputRetry = nil
+        iconHasDisplayOutput = output?.isDisplayOutput == true
+        refreshStatusItemVisibility()
     }
 
     private static func audioDeviceUID(_ id: AudioDeviceID) -> String? {
@@ -1539,7 +1628,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func onAudioOutputChanged() {
         guard !terminating else { return }
         testToneEpoch.advance()
-        let uid = selectedDisplayOutput()?.uid
+        let output = defaultOutputSnapshot()
+        updateIconOutput(output)
+        let uid = output.flatMap { $0.isDisplayOutput ? $0.uid : nil }
         logOutputUID = uid
         logScanCursor = Date()
         timelineSignal.clear()
@@ -1730,6 +1821,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     @objc private func check() {
+        refreshIconOutput()
         runCheck(forceRecovery: false, reason: "periodic check")
     }
 
@@ -2222,6 +2314,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         recoveryRetryWorkItem?.cancel()
         displayCheckWorkItem?.cancel()
         ddcResetWorkItem?.cancel()
+        iconOutputRetry?.cancel()
         volumeSetWork?.cancel()
         timer?.invalidate()
         updateTimer?.invalidate()
